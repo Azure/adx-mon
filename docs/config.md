@@ -551,6 +551,62 @@ Available parser types:
     name = 'logrouter'
 
 ```
+## File Target Attributes
+
+Set `add-attributes` on a `file-target` to attach static string resource attributes to every log from that file. In this example, both files write to the same table and use different `nic` values to identify the source.
+
+Global `add-labels`, host-log `add-attributes`, and configured metadata labels can overwrite file-target attributes with the same key. The ADX `Resource` column omits keys prefixed with `label.`, `annotation.`, or `adxmon_`. Use `lift-resources` to store those keys in separate columns.
+
+```toml
+# Defines a host log scraper.
+[[host-log]]
+  # Disable discovery of Kubernetes pod targets. Only one HostLog configuration can use Kubernetes discovery.
+  disable-kube-discovery = true
+  # Defines a static Kubernetes pod target to scrape. These are pods managed by the Kubelet and not discoverable via the apiserver.
+  static-pod-target = []
+  # Defines a journal target to scrape.
+  journal-target = []
+  # Defines a kernel target to scrape.
+  kernel-target = []
+  # Defines a list of transforms to apply to log lines.
+  transforms = []
+  # List of exporter names to forward logs to.
+  exporters = []
+
+  # Defines a tail file target.
+  [[host-log.file-target]]
+    # The path to the file to tail.
+    file-path = '/var/log/provider-nic0.log'
+    # The type of log being output. This defines how timestamps and log messages are extracted from structured log types like docker json files. Options are: docker, cri, kubernetes, plain, or unset.
+    log-type = ''
+    # Database to store logs in.
+    database = 'Logs'
+    # Table to store logs in.
+    table = 'Provider'
+    # Parsers to apply sequentially to the log line.
+    parsers = []
+
+    # String resource attributes added to each log from this file.
+    [host-log.file-target.add-attributes]
+      nic = '0'
+
+  [[host-log.file-target]]
+    # The path to the file to tail.
+    file-path = '/var/log/provider-nic1.log'
+    # The type of log being output. This defines how timestamps and log messages are extracted from structured log types like docker json files. Options are: docker, cri, kubernetes, plain, or unset.
+    log-type = ''
+    # Database to store logs in.
+    database = 'Logs'
+    # Table to store logs in.
+    table = 'Provider'
+    # Parsers to apply sequentially to the log line.
+    parsers = []
+
+    # String resource attributes added to each log from this file.
+    [host-log.file-target.add-attributes]
+      nic = '1'
+
+```
 ## Kubelet Discovery
 
 The kubelet-discovery configuration enables pod discovery via the local kubelet API instead of the Kubernetes API server. When configured, the collector polls the kubelet's `/pods` endpoint to discover running pods on the node. This method of discovery is useful in large cluster scenarios where minimizing API server load is important. When the `[kubelet-discovery]` block exists, [Prometheus Scrape](#prometheus-scrape) and [Host Log](#host-log) will utilize this mechanism to discover pods.

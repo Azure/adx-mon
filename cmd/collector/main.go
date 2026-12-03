@@ -693,12 +693,17 @@ func realMain(ctx *cli.Context) error {
 
 			staticTargets := []tail.FileTailTarget{}
 			for _, target := range v.StaticFileTargets {
+				resources := make(map[string]any, len(target.AddAttributes))
+				for key, value := range target.AddAttributes {
+					resources[key] = value
+				}
 				staticTargets = append(staticTargets, tail.FileTailTarget{
-					FilePath: target.FilePath,
-					LogType:  target.LogType,
-					Database: target.Database,
-					Table:    target.Table,
-					Parsers:  target.Parsers,
+					FilePath:  target.FilePath,
+					LogType:   target.LogType,
+					Database:  target.Database,
+					Table:     target.Table,
+					Parsers:   target.Parsers,
+					Resources: resources,
 				})
 			}
 

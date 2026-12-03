@@ -410,6 +410,34 @@ func getContents() Contents {
 				},
 			},
 			{
+				Title: "File Target Attributes",
+				Description: "Set `add-attributes` on a `file-target` to attach static string resource attributes to every log from that file. " +
+					"In this example, both files write to the same table and use different `nic` values to identify the source.\n\n" +
+					"Global `add-labels`, host-log `add-attributes`, and configured metadata labels can overwrite file-target attributes with the same key. " +
+					"The ADX `Resource` column omits keys prefixed with `label.`, `annotation.`, or `adxmon_`. Use `lift-resources` to store those keys in separate columns.",
+				Config: &config.Config{
+					HostLog: []*config.HostLog{
+						{
+							DisableKubeDiscovery: true,
+							StaticFileTargets: []*config.TailTarget{
+								{
+									FilePath:      "/var/log/provider-nic0.log",
+									Database:      "Logs",
+									Table:         "Provider",
+									AddAttributes: map[string]string{"nic": "0"},
+								},
+								{
+									FilePath:      "/var/log/provider-nic1.log",
+									Database:      "Logs",
+									Table:         "Provider",
+									AddAttributes: map[string]string{"nic": "1"},
+								},
+							},
+						},
+					},
+				},
+			},
+			{
 				Title:       "Kubelet Discovery",
 				Description: KubeletDiscoveryDescription,
 				Config: &config.Config{
