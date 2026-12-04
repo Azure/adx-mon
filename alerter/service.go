@@ -306,6 +306,8 @@ func (l *Alerter) Close() error {
 	if err := l.alertCli.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("failed to close alert client: %w", err))
 	}
+	// Only after the drain above, so delivery outcomes that settled during it can still reach AlertRule status.
+	l.executor.CloseDeliveryStatus()
 
 	// Shut down the HTTP server so the listener stops accepting connections and
 	// the bound port is released before the remaining components are torn down.

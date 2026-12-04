@@ -35,7 +35,9 @@ type EvaluationAlertCli interface {
 	AlertCli
 	BeginEvaluation(meta alert.EvalMeta) uint64
 	EnqueueEvaluation(ctx context.Context, evalID uint64, a alert.Alert) error
+	EnqueueNotice(ctx context.Context, evalID uint64, a alert.Alert) error
 	SealEvaluation(evalID uint64, forceThrottled bool, extraSuppressed []alert.SuppressedAlert, extraSuppressedTotal int, incomplete bool)
+	AbortEvaluation(evalID uint64)
 }
 
 type evalIDContextKey struct{}
@@ -63,6 +65,11 @@ type Executor struct {
 	tags map[string]string
 
 	querySlots chan struct{}
+
+	// deliveryStatus publishes NotificationDelivery conditions. Open starts it when a Kubernetes
+	// client is configured; it outlives Close so outcomes settled during the notification drain
+	// can still be written, and CloseDeliveryStatus stops it.
+	deliveryStatus *deliveryStatusWriter
 
 	wg      sync.WaitGroup
 	closeFn context.CancelFunc
@@ -124,6 +131,9 @@ func (e *Executor) Open(ctx context.Context) error {
 	ctx, e.closeFn = context.WithCancel(ctx)
 	logger.Infof("Begin executing %d queries", len(e.ruleStore.Rules()))
 
+	if e.ctrlCli != nil {
+		e.deliveryStatus = newDeliveryStatusWriter(e.ctrlCli, e.clock)
+	}
 	e.syncWorkers(ctx)
 	e.wg.Add(1)
 	go e.periodicSync(ctx)
@@ -145,12 +155,14 @@ func (e *Executor) newWorker(rule *rules.Rule) *worker {
 		HandlerFn:        e.HandlerFn,
 		CtrlClient:       e.ctrlCli,
 		sharedQuerySlots: e.querySlots,
+		deliveryStatus:   e.deliveryStatus,
 		Clock:            e.clock,
 	})
 }
 
 // Close cancels the executor context, then waits for every goroutine the
 // executor owns to drain: the tracked workers and the periodicSync loop.
+// The delivery status writer keeps running until CloseDeliveryStatus.
 func (e *Executor) Close() error {
 	if e.closeFn != nil {
 		e.closeFn()
@@ -173,6 +185,15 @@ func (e *Executor) Close() error {
 	}
 
 	return nil
+}
+
+// CloseDeliveryStatus attempts the delivery outcomes still to be written, within one shutdown budget,
+// and stops the delivery status writer. Call it after the alert client has drained, so outcomes that
+// settle during the drain can still be written.
+func (e *Executor) CloseDeliveryStatus() {
+	if e.deliveryStatus != nil {
+		e.deliveryStatus.Close()
+	}
 }
 
 // HandlerFn converts rows of a query to Alerts.

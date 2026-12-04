@@ -421,6 +421,8 @@ func TestFanoutClient_RetriesWithExponentialBackoffJitterAnd5mTTL(t *testing.T) 
 
 func TestFanoutClient_OverflowDropsOldestQueuedWithoutCancellingInFlight(t *testing.T) {
 	t.Run("item limit drops oldest queued without cancelling in-flight POST", func(t *testing.T) {
+		require.Equal(t, 256, alert.DefaultMaxQueueItems)
+
 		inFlightStarted := make(chan struct{})
 		releaseInFlight := make(chan struct{})
 		var inFlightCancelled atomic.Bool
@@ -429,7 +431,7 @@ func TestFanoutClient_OverflowDropsOldestQueuedWithoutCancellingInFlight(t *test
 		var delivered []string
 
 		sender := senderFunc(func(ctx context.Context, _ string, a alert.Alert) error {
-			if a.Title == "alert-1-inflight" {
+			if a.Title == "alert-inflight" {
 				close(inFlightStarted)
 				select {
 				case <-ctx.Done():
@@ -444,11 +446,11 @@ func TestFanoutClient_OverflowDropsOldestQueuedWithoutCancellingInFlight(t *test
 			return nil
 		})
 
+		// Default queue bound: 256 queued items per endpoint.
 		fc, err := alert.NewFanoutClient(
 			[]string{"http://overflow-items.example:8080"},
 			alert.WithSender(sender),
 			alert.WithConcurrency(1),
-			alert.WithMaxQueueItems(2),
 		)
 		require.NoError(t, err)
 		epID := fc.EndpointIDs()[0]
@@ -456,70 +458,385 @@ func TestFanoutClient_OverflowDropsOldestQueuedWithoutCancellingInFlight(t *test
 
 		require.NoError(t, fc.Open(context.Background()))
 
-		// Pop alert-1 into in-flight worker
-		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: "alert-1-inflight", Severity: 1, Source: "ns/r1"}))
+		// Pop alert-inflight into the only worker.
+		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: "alert-inflight", Severity: 1, Source: "ns/r1"}))
 		recvWithTimeout(t, inFlightStarted, "item overflow in-flight start")
 
-		// Enqueue 3 items into maxQueueItems=2 queue: alert-2-oldest is evicted, alert-1-inflight is NOT cancelled!
-		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: "alert-2-oldest", Severity: 1, Source: "ns/r1"}))
-		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: "alert-3-kept", Severity: 1, Source: "ns/r1"}))
-		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: "alert-4-newest", Severity: 1, Source: "ns/r1"}))
+		// Enqueue 257 items into the 256-item queue: queued-000 is evicted and alert-inflight is NOT cancelled.
+		for i := range alert.DefaultMaxQueueItems + 1 {
+			require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: fmt.Sprintf("queued-%03d", i), Severity: 1, Source: "ns/r1"}))
+		}
+		require.Equal(t, float64(alert.DefaultMaxQueueItems), metricValue(t, metrics.EndpointQueueDepth.WithLabelValues(epID)))
 
 		require.False(t, inFlightCancelled.Load())
 		close(releaseInFlight)
 		require.NoError(t, fc.Close())
 
 		require.False(t, inFlightCancelled.Load())
-		require.Equal(t, []string{"alert-1-inflight", "alert-3-kept", "alert-4-newest"}, delivered)
+		require.Len(t, delivered, alert.DefaultMaxQueueItems+1)
+		require.Equal(t, "alert-inflight", delivered[0])
+		require.Equal(t, "queued-001", delivered[1])
+		require.Equal(t, "queued-256", delivered[len(delivered)-1])
+		require.NotContains(t, delivered, "queued-000")
 		require.Equal(t, beforeOverflow+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow)))
 	})
+}
 
-	t.Run("byte budget limit drops oldest queued items without cancelling in-flight POST", func(t *testing.T) {
-		inFlightStarted := make(chan struct{})
-		releaseInFlight := make(chan struct{})
-		var mu sync.Mutex
-		var delivered []string
+func TestFanoutClient_TwoWaveBurstEvictsOnlyOnSlowReceiver(t *testing.T) {
+	const (
+		rowsPerRule = 25
+		wave        = 10 * rowsPerRule // ten rules at the default 25-row cap
+		workers     = alert.DefaultWorkersPerEndpoint
+		queueBound  = 256
+		evicted     = (wave - workers) + wave - queueBound // wave-1 items still queued plus wave 2, over the bound
+	)
+	require.Equal(t, queueBound, alert.DefaultMaxQueueItems)
 
-		sender := senderFunc(func(ctx context.Context, _ string, a alert.Alert) error {
-			if a.Title == "inflight" {
-				close(inFlightStarted)
-				<-releaseInFlight
-			}
+	releaseSlow := make(chan struct{})
+	releaseSlowOnce := sync.OnceFunc(func() { close(releaseSlow) })
+	defer releaseSlowOnce()
+
+	var slowInFlight atomic.Int32
+	var mu sync.Mutex
+	var fastTitles, slowTitles []string
+	sender := senderFunc(func(_ context.Context, endpoint string, a alert.Alert) error {
+		if strings.Contains(endpoint, "slow-receiver") {
+			slowInFlight.Add(1)
+			<-releaseSlow
 			mu.Lock()
-			delivered = append(delivered, a.Title)
+			slowTitles = append(slowTitles, a.Title)
 			mu.Unlock()
 			return nil
-		})
+		}
+		mu.Lock()
+		fastTitles = append(fastTitles, a.Title)
+		mu.Unlock()
+		return nil
+	})
+	fastCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(fastTitles)
+	}
 
-		sample := alert.Alert{Title: "queued-a", Description: strings.Repeat("x", 200), Severity: 2, Source: "ns/r2"}
-		rawJSON, err := json.Marshal(sample)
+	// Production defaults: 10 workers and 256 queued items per endpoint.
+	fc, err := alert.NewFanoutClient(
+		[]string{"http://fast-receiver.example:8080", "http://slow-receiver.example:8080"},
+		alert.WithSender(sender),
+	)
+	require.NoError(t, err)
+	fastID, slowID := fc.EndpointIDs()[0], fc.EndpointIDs()[1]
+	beforeFastOverflow := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(fastID, alert.DropReasonOverflow))
+	beforeSlowOverflow := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(slowID, alert.DropReasonOverflow))
+
+	require.NoError(t, fc.Open(context.Background()))
+	defer func() {
+		releaseSlowOnce()
+		_ = fc.Close()
+	}()
+
+	title := func(w, i int) string {
+		return fmt.Sprintf("wave%d-rule%02d-row%02d", w, i/rowsPerRule, i%rowsPerRule)
+	}
+	sendWave := func(w int) {
+		for i := range wave {
+			require.NoError(t, fc.Create(context.Background(), "", alert.Alert{
+				Title:    title(w, i),
+				Severity: 2,
+				Source:   fmt.Sprintf("burst/rule-%02d", i/rowsPerRule),
+			}))
+		}
+	}
+
+	// Wave 1 fits the bound on both endpoints. The slow receiver holds its workers on the first items
+	// while the fast receiver delivers everything.
+	sendWave(1)
+	require.Eventually(t, func() bool {
+		return fastCount() == wave &&
+			slowInFlight.Load() == workers &&
+			metricValue(t, metrics.EndpointQueueDepth.WithLabelValues(slowID)) == wave-workers
+	}, 5*time.Second, time.Millisecond)
+
+	// Wave 2 arrives while the slow receiver is still stuck: its oldest queued wave-1 items are evicted.
+	sendWave(2)
+	require.Eventually(t, func() bool { return fastCount() == 2*wave }, 5*time.Second, time.Millisecond)
+	require.Equal(t, float64(queueBound), metricValue(t, metrics.EndpointQueueDepth.WithLabelValues(slowID)))
+	require.Equal(t, beforeSlowOverflow+evicted, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(slowID, alert.DropReasonOverflow)))
+
+	releaseSlowOnce()
+	require.NoError(t, fc.Close())
+
+	var wantFast, wantSlow []string
+	for i := range wave {
+		wantFast = append(wantFast, title(1, i))
+		if i < workers || i >= workers+evicted {
+			wantSlow = append(wantSlow, title(1, i))
+		}
+	}
+	for i := range wave {
+		wantFast = append(wantFast, title(2, i))
+		wantSlow = append(wantSlow, title(2, i))
+	}
+	require.ElementsMatch(t, wantFast, fastTitles, "fast receiver must lose nothing")
+	require.ElementsMatch(t, wantSlow, slowTitles, "slow receiver keeps its in-flight items and the newest queued ones")
+	require.Equal(t, beforeFastOverflow, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(fastID, alert.DropReasonOverflow)))
+}
+
+func TestFanoutClient_AlertSizeCeiling(t *testing.T) {
+	require.Equal(t, 200*1024, alert.DefaultMaxAlertBytes)
+
+	var mu sync.Mutex
+	var bodySizes []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		bodySizes = append(bodySizes, len(body))
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	alertOfSize := func(title string, size int) alert.Alert {
+		a := alert.Alert{Title: title, Severity: 2, Source: "ns/" + title}
+		base, err := json.Marshal(a)
 		require.NoError(t, err)
-		// Fit at most 1 such item in the queue by byte budget
-		fc, err := alert.NewFanoutClient(
-			[]string{"http://overflow-bytes.example:8080"},
-			alert.WithSender(sender),
-			alert.WithConcurrency(1),
-			alert.WithMaxQueueItems(1024),
-			alert.WithMaxQueueBytes(len(rawJSON)+20),
-		)
+		a.Description = strings.Repeat("x", size-len(base))
+		full, err := json.Marshal(a)
+		require.NoError(t, err)
+		require.Len(t, full, size)
+		return a
+	}
+
+	fc, err := alert.NewFanoutClient([]string{srv.URL}, alert.WithConcurrency(1))
+	require.NoError(t, err)
+	epID := fc.EndpointIDs()[0]
+	beforeOversized := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOversized))
+	beforeOverflow := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow))
+
+	require.NoError(t, fc.Open(context.Background()))
+	require.NoError(t, fc.Create(context.Background(), "", alertOfSize("at-ceiling", alert.DefaultMaxAlertBytes)))
+	require.NoError(t, fc.Create(context.Background(), "", alertOfSize("over-ceiling", alert.DefaultMaxAlertBytes+1)))
+	require.NoError(t, fc.Close())
+
+	require.Equal(t, []int{alert.DefaultMaxAlertBytes}, bodySizes, "only the 200 KiB body is POSTed")
+	require.Equal(t, beforeOversized+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOversized)))
+	require.Equal(t, beforeOverflow, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow)))
+	require.Equal(t, float64(1), metricValue(t, metrics.NotificationUnhealthy.WithLabelValues("ns", "over-ceiling")))
+}
+
+// TestFanoutClient_EvaluationSettlement checks the delivery outcome each endpoint reports for one
+// evaluation, that OnSettled runs exactly once after every endpoint settled, and that no evaluation
+// stays pending.
+func TestFanoutClient_EvaluationSettlement(t *testing.T) {
+	const healthyURL, testedURL = "http://settle-healthy.example:8080", "http://settle-tested.example:8080"
+	isSummary := func(a alert.Alert) bool { return strings.HasPrefix(a.Source, "notification-failure/") }
+	row := func(title string) alert.Alert {
+		return alert.Alert{Title: title, Severity: 2, Source: "settle-ns/rule"}
+	}
+	oversized := row("oversized")
+	oversized.Description = strings.Repeat("x", alert.DefaultMaxAlertBytes)
+	badRequest := &alert.StatusError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}
+	attempted := alert.EndpointDeliveryOutcome{Attempted: true}
+
+	cases := []struct {
+		name string
+		// respond answers the tested endpoint; the healthy endpoint accepts everything.
+		respond func(a alert.Alert) error
+		rows    []alert.Alert
+		notices []alert.Alert // enqueued after the rows as generated notices
+		rowCap  bool          // seal as a Kusto row cap
+		// wantHealthy and wantTested are the endpoints' outcomes without their EndpointID.
+		wantHealthy alert.EndpointDeliveryOutcome
+		wantTested  alert.EndpointDeliveryOutcome
+		wantPosts   []string // titles the tested endpoint received, "summary" for the throttle summary
+	}{
+		{
+			name:        "every endpoint delivers",
+			rows:        []alert.Alert{row("r1"), row("r2")},
+			wantHealthy: attempted,
+			wantTested:  attempted,
+			wantPosts:   []string{"r1", "r2"},
+		},
+		{
+			name: "a permanent failure fails only that endpoint",
+			respond: func(a alert.Alert) error {
+				if a.Title == "r1" {
+					return badRequest
+				}
+				return nil
+			},
+			rows:        []alert.Alert{row("r1"), row("r2")},
+			wantHealthy: attempted,
+			wantTested:  alert.EndpointDeliveryOutcome{Attempted: true, FailureReason: alert.DropReasonPermanentError},
+			wantPosts:   []string{"r1", "r2"},
+		},
+		{
+			name: "HTTP 429 on a row throttles that endpoint and sends one summary",
+			respond: func(a alert.Alert) error {
+				if isSummary(a) {
+					return nil
+				}
+				return alert.ErrTooManyRequests
+			},
+			rows:        []alert.Alert{row("r1"), row("r2"), row("r3")},
+			wantHealthy: attempted,
+			wantTested:  alert.EndpointDeliveryOutcome{Attempted: true, Throttled: true},
+			wantPosts:   []string{"r1", "summary"},
+		},
+		{
+			name: "HTTP 429 on the row-cap summary throttles without a second summary",
+			respond: func(a alert.Alert) error {
+				if isSummary(a) {
+					return alert.ErrTooManyRequests
+				}
+				return nil
+			},
+			rows:        []alert.Alert{row("r1")},
+			rowCap:      true,
+			wantHealthy: attempted,
+			wantTested:  alert.EndpointDeliveryOutcome{Attempted: true, Throttled: true},
+			wantPosts:   []string{"r1", "summary"},
+		},
+		{
+			name: "a failed row-cap summary fails that endpoint",
+			respond: func(a alert.Alert) error {
+				if isSummary(a) {
+					return badRequest
+				}
+				return nil
+			},
+			rows:        []alert.Alert{row("r1")},
+			rowCap:      true,
+			wantHealthy: attempted,
+			wantTested:  alert.EndpointDeliveryOutcome{Attempted: true, FailureReason: alert.DropReasonPermanentError},
+			wantPosts:   []string{"r1", "summary"},
+		},
+		{
+			name: "a notice is delivered after its evaluation was throttled",
+			respond: func(a alert.Alert) error {
+				if a.Title == "r1" {
+					return alert.ErrTooManyRequests
+				}
+				return nil
+			},
+			rows:        []alert.Alert{row("r1")},
+			notices:     []alert.Alert{row("notice")},
+			wantHealthy: attempted,
+			wantTested:  alert.EndpointDeliveryOutcome{Attempted: true, Throttled: true},
+			wantPosts:   []string{"r1", "notice", "summary"},
+		},
+		{
+			name:        "an oversized-only evaluation fails every endpoint",
+			rows:        []alert.Alert{oversized},
+			wantHealthy: alert.EndpointDeliveryOutcome{Attempted: true, FailureReason: alert.DropReasonOversized},
+			wantTested:  alert.EndpointDeliveryOutcome{Attempted: true, FailureReason: alert.DropReasonOversized},
+		},
+		{
+			name: "an evaluation without rows attempts nothing",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var posts []string
+			sender := senderFunc(func(_ context.Context, endpoint string, a alert.Alert) error {
+				if !strings.HasPrefix(endpoint, testedURL) {
+					return nil
+				}
+				mu.Lock()
+				if isSummary(a) {
+					posts = append(posts, "summary")
+				} else {
+					posts = append(posts, a.Title)
+				}
+				mu.Unlock()
+				if tc.respond == nil {
+					return nil
+				}
+				return tc.respond(a)
+			})
+			fc, err := alert.NewFanoutClient([]string{healthyURL, testedURL}, alert.WithSender(sender), alert.WithConcurrency(1))
+			require.NoError(t, err)
+			require.NoError(t, fc.Open(context.Background()))
+
+			var settled []alert.EvalDeliverySummary
+			evalID := fc.BeginEvaluation(alert.EvalMeta{Namespace: "settle-ns", Name: "rule", OnSettled: func(s alert.EvalDeliverySummary) {
+				mu.Lock()
+				settled = append(settled, s)
+				mu.Unlock()
+			}})
+			for _, a := range tc.rows {
+				require.NoError(t, fc.EnqueueEvaluation(context.Background(), evalID, a))
+			}
+			for _, a := range tc.notices {
+				require.NoError(t, fc.EnqueueNotice(context.Background(), evalID, a))
+			}
+			if tc.rowCap {
+				fc.SealEvaluation(evalID, true, []alert.SuppressedAlert{{Title: "capped", Severity: 2}}, 1, false)
+			} else {
+				fc.SealEvaluation(evalID, false, nil, 0, false)
+			}
+			require.NoError(t, fc.Close())
+
+			require.Len(t, settled, 1, "OnSettled runs exactly once")
+			require.Equal(t, evalID, settled[0].EvalID)
+			require.False(t, settled[0].Aborted)
+			ids := fc.EndpointIDs()
+			wantHealthy, wantTested := tc.wantHealthy, tc.wantTested
+			wantHealthy.EndpointID, wantTested.EndpointID = ids[0], ids[1]
+			require.ElementsMatch(t, []alert.EndpointDeliveryOutcome{wantHealthy, wantTested}, settled[0].Endpoints)
+			require.Equal(t, tc.wantPosts, posts)
+			require.Zero(t, fc.PendingEvaluations())
+		})
+	}
+
+	t.Run("an oversized row after HTTP 429 still fails as oversized", func(t *testing.T) {
+		sender := senderFunc(func(_ context.Context, _ string, a alert.Alert) error {
+			if isSummary(a) {
+				return nil
+			}
+			return alert.ErrTooManyRequests
+		})
+		fc, err := alert.NewFanoutClient([]string{testedURL}, alert.WithSender(sender), alert.WithConcurrency(1))
 		require.NoError(t, err)
 		epID := fc.EndpointIDs()[0]
-		beforeOverflow := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow))
-
+		throttledDrops := func() float64 {
+			var pb dto.Metric
+			_ = metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonThrottled).Write(&pb)
+			return pb.GetCounter().GetValue()
+		}
+		before := throttledDrops()
 		require.NoError(t, fc.Open(context.Background()))
-		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: "inflight", Severity: 2, Source: "ns/r2"}))
-		recvWithTimeout(t, inFlightStarted, "byte overflow in-flight start")
 
-		require.NoError(t, fc.Create(context.Background(), "", sample))
-		sample2 := sample
-		sample2.Title = "queued-b"
-		require.NoError(t, fc.Create(context.Background(), "", sample2))
-
-		close(releaseInFlight)
+		var settled []alert.EvalDeliverySummary
+		evalID := fc.BeginEvaluation(alert.EvalMeta{Namespace: "settle-ns", Name: "rule", OnSettled: func(s alert.EvalDeliverySummary) {
+			settled = append(settled, s)
+		}})
+		require.NoError(t, fc.EnqueueEvaluation(context.Background(), evalID, row("r1")))
+		// The 429 on r1 is recorded after the endpoint is marked throttled for the evaluation.
+		require.Eventually(t, func() bool { return throttledDrops() > before }, 5*time.Second, time.Millisecond)
+		require.NoError(t, fc.EnqueueEvaluation(context.Background(), evalID, oversized))
+		fc.SealEvaluation(evalID, false, nil, 0, false)
 		require.NoError(t, fc.Close())
 
-		require.Equal(t, []string{"inflight", "queued-b"}, delivered)
-		require.Equal(t, beforeOverflow+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow)))
+		require.Len(t, settled, 1)
+		require.Equal(t, []alert.EndpointDeliveryOutcome{{EndpointID: epID, Attempted: true, Throttled: true, FailureReason: alert.DropReasonOversized}}, settled[0].Endpoints)
+		require.Zero(t, fc.PendingEvaluations())
+	})
+
+	t.Run("an evaluation begun after Close settles at once with no endpoints", func(t *testing.T) {
+		fc, err := alert.NewFanoutClient([]string{healthyURL}, alert.WithSender(senderFunc(func(context.Context, string, alert.Alert) error { return nil })))
+		require.NoError(t, err)
+		require.NoError(t, fc.Close())
+		var settled []alert.EvalDeliverySummary
+		fc.BeginEvaluation(alert.EvalMeta{OnSettled: func(s alert.EvalDeliverySummary) { settled = append(settled, s) }})
+		require.Len(t, settled, 1)
+		require.Empty(t, settled[0].Endpoints)
+		require.Zero(t, fc.PendingEvaluations())
 	})
 }
 
@@ -592,6 +909,127 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 		require.Equal(t, float64(0), metricValue(t, metrics.EndpointQueueDepth.WithLabelValues(epID)))
 	})
 
+	t.Run("an answer whose body is still being read at the 50s deadline counts unless a retry would follow it", func(t *testing.T) {
+		unavailable := &alert.StatusError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}
+		for _, tc := range []struct {
+			earlier503s int
+			answer      error
+			want        alert.EndpointDeliveryOutcome
+		}{
+			{0, &alert.StatusError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}, alert.EndpointDeliveryOutcome{Attempted: true, FailureReason: alert.DropReasonPermanentError}},
+			{0, alert.ErrTooManyRequests, alert.EndpointDeliveryOutcome{Attempted: true, Throttled: true}},
+			// The fourth attempt is the last one allowed, so its 503 exhausts the retries.
+			{3, unavailable, alert.EndpointDeliveryOutcome{Attempted: true, FailureReason: alert.DropReasonRetriesExhausted}},
+			// A 503 on an earlier attempt would be retried, and no retry runs after the deadline: a shutdown drop.
+			{0, unavailable, alert.EndpointDeliveryOutcome{Attempted: true}},
+		} {
+			fakeClock := clocktesting.NewFakeClock(time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC))
+			headers := make(chan struct{})
+			var attempts atomic.Int32
+			// The receiver's status line has arrived, and reading the rest of its response blocks until
+			// the drain deadline cuts it off. The client then returns that status, as Client.Create does.
+			sender := senderFunc(func(ctx context.Context, _ string, _ alert.Alert) error {
+				if int(attempts.Add(1)) <= tc.earlier503s {
+					return unavailable
+				}
+				close(headers)
+				<-ctx.Done()
+				return tc.answer
+			})
+			fc, err := alert.NewFanoutClient([]string{"http://slow-body.example:8080"}, alert.WithSender(sender), alert.WithConcurrency(1), alert.WithClock(fakeClock),
+				alert.WithJitter(func(base time.Duration) time.Duration { return base }))
+			require.NoError(t, err)
+			epID := fc.EndpointIDs()[0]
+			beforeRetry := metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeRetry))
+			beforeShutdownDrops := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown))
+			require.NoError(t, fc.Open(context.Background()))
+			var settled []alert.EvalDeliverySummary
+			evalID := fc.BeginEvaluation(alert.EvalMeta{Namespace: "ns", Name: "slow-body", OnSettled: func(s alert.EvalDeliverySummary) {
+				settled = append(settled, s)
+			}})
+			require.NoError(t, fc.EnqueueEvaluation(context.Background(), evalID, alert.Alert{Title: "slow-body-1", Severity: 2, Source: "ns/slow-body"}))
+			fc.SealEvaluation(evalID, false, nil, 0, false)
+			for i := range tc.earlier503s {
+				waitForRetryTimer(t, fakeClock, epID, beforeRetry+float64(i+1))
+				fakeClock.Step(2 * time.Second) // covers each backoff: 500ms, 1s, then 2s
+			}
+			recvWithTimeout(t, headers, "status line received")
+
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- fc.Close()
+			}()
+			require.Eventually(t, fc.Closed, 5*time.Second, time.Millisecond)
+			fakeClock.Step(50 * time.Second)
+			require.NoError(t, recvWithTimeout(t, closeDone, "50s drain Close completion"))
+
+			tc.want.EndpointID = epID
+			require.Len(t, settled, 1)
+			require.Equal(t, []alert.EndpointDeliveryOutcome{tc.want}, settled[0].Endpoints)
+			require.Equal(t, beforeRetry+float64(tc.earlier503s), metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeRetry)),
+				"no retry is counted for the answer the deadline cut off")
+			if tc.want == (alert.EndpointDeliveryOutcome{EndpointID: epID, Attempted: true}) {
+				// A success would give the same outcome, so check that the deadline cut the delivery off.
+				require.True(t, settled[0].Aborted)
+				require.Equal(t, beforeShutdownDrops+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown)))
+			}
+		}
+	})
+
+	t.Run("an HTTP 429 during the drain still sends the summary of an evaluation shutdown cut off", func(t *testing.T) {
+		fakeClock := clocktesting.NewFakeClock(time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC))
+		inFlightStarted := make(chan struct{})
+		answer := make(chan struct{})
+		var summaries atomic.Int32
+		sender := senderFunc(func(_ context.Context, _ string, a alert.Alert) error {
+			if strings.HasPrefix(a.Source, "notification-failure/") {
+				summaries.Add(1)
+				return nil
+			}
+			close(inFlightStarted)
+			<-answer
+			return alert.ErrTooManyRequests
+		})
+		fc, err := alert.NewFanoutClient(
+			[]string{"http://throttled-drain.example:8080"},
+			alert.WithSender(sender),
+			alert.WithConcurrency(1),
+			alert.WithClock(fakeClock),
+		)
+		require.NoError(t, err)
+		epID := fc.EndpointIDs()[0]
+		require.NoError(t, fc.Open(context.Background()))
+
+		var settled []alert.EvalDeliverySummary
+		evalID := fc.BeginEvaluation(alert.EvalMeta{Namespace: "ns", Name: "throttled", OnSettled: func(s alert.EvalDeliverySummary) {
+			settled = append(settled, s)
+		}})
+		require.NoError(t, fc.EnqueueEvaluation(context.Background(), evalID, alert.Alert{Title: "throttled-1", Severity: 2, Source: "ns/throttled"}))
+		recvWithTimeout(t, inFlightStarted, "throttled receiver start")
+		// Shutdown stops the rule worker before the client drains.
+		fc.AbortEvaluation(evalID)
+		// An evaluation with nothing queued settles once the endpoint has begun to drain.
+		draining := make(chan struct{})
+		fc.BeginEvaluation(alert.EvalMeta{Namespace: "ns", Name: "idle", OnSettled: func(alert.EvalDeliverySummary) {
+			close(draining)
+		}})
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- fc.Close()
+		}()
+		recvWithTimeout(t, draining, "drain start")
+		fakeClock.Step(time.Second)
+		close(answer)
+		require.NoError(t, recvWithTimeout(t, closeDone, "drain Close completion"))
+
+		require.Equal(t, int32(1), summaries.Load(), "the workers still run, so the summary is sent")
+		require.Len(t, settled, 1)
+		require.True(t, settled[0].Aborted)
+		require.Equal(t, []alert.EndpointDeliveryOutcome{{EndpointID: epID, Attempted: true, Throttled: true}}, settled[0].Endpoints)
+		require.Zero(t, fc.PendingEvaluations())
+	})
+
 	t.Run("exceeding 50s drain deadline cancels stuck worker and records shutdown drops for in-flight and queued items", func(t *testing.T) {
 		fakeClock := clocktesting.NewFakeClock(time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC))
 		inFlightStarted := make(chan struct{})
@@ -611,15 +1049,30 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 			alert.WithSender(sender),
 			alert.WithConcurrency(1),
 			alert.WithClock(fakeClock),
+			alert.WithMaxQueueItems(1),
 		)
 		require.NoError(t, err)
 		epID := fc.EndpointIDs()[0]
 		beforeShutdownDrops := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown))
+		beforeOverflow := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow))
 
 		require.NoError(t, fc.Open(context.Background()))
-		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: "hung-1", Severity: 2, Source: "ns/hung"}))
-		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: "hung-queued-2", Severity: 2, Source: "ns/hung"}))
+		var mu sync.Mutex
+		var settled []alert.EvalDeliverySummary
+		onSettled := func(s alert.EvalDeliverySummary) {
+			mu.Lock()
+			settled = append(settled, s)
+			mu.Unlock()
+		}
+		// The in-flight row is the last one of a row-capped evaluation, and another evaluation's row
+		// fills the queue, so a summary queued at the deadline would evict that row.
+		capped := fc.BeginEvaluation(alert.EvalMeta{Namespace: "ns", Name: "hung", OnSettled: onSettled})
+		require.NoError(t, fc.EnqueueEvaluation(context.Background(), capped, alert.Alert{Title: "hung-1", Severity: 2, Source: "ns/hung"}))
 		recvWithTimeout(t, inFlightStarted, "50s hung receiver start")
+		fc.SealEvaluation(capped, true, nil, 1, false)
+		queued := fc.BeginEvaluation(alert.EvalMeta{Namespace: "ns", Name: "hung", OnSettled: onSettled})
+		require.NoError(t, fc.EnqueueEvaluation(context.Background(), queued, alert.Alert{Title: "hung-queued-2", Severity: 2, Source: "ns/hung"}))
+		fc.SealEvaluation(queued, false, nil, 0, false)
 
 		closeDone := make(chan error, 1)
 		go func() {
@@ -631,7 +1084,15 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 		require.NoError(t, recvWithTimeout(t, closeDone, "50s drain Close completion"))
 
 		require.Equal(t, beforeShutdownDrops+2, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown)))
+		require.Equal(t, beforeOverflow, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow)))
 		require.Equal(t, float64(0), metricValue(t, metrics.EndpointQueueDepth.WithLabelValues(epID)))
+		// Deliveries cut off by shutdown settle as aborted, never as failures, and queue no summary.
+		require.Len(t, settled, 2)
+		for _, s := range settled {
+			require.True(t, s.Aborted)
+			require.Equal(t, []alert.EndpointDeliveryOutcome{{EndpointID: epID, Attempted: true}}, s.Endpoints)
+		}
+		require.Zero(t, fc.PendingEvaluations())
 	})
 }
 
@@ -953,7 +1414,7 @@ func TestFanoutClient_Stalled400BodyTimeoutStillFailsPermanentlyWithoutRetry(t *
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
-		// Stall body past the 50ms per-attempt timeout
+		// Stall the body past the per-attempt timeout
 		select {
 		case <-r.Context().Done():
 		case <-stopHandler:
@@ -965,7 +1426,7 @@ func TestFanoutClient_Stalled400BodyTimeoutStillFailsPermanentlyWithoutRetry(t *
 	fc, err := alert.NewFanoutClient(
 		[]string{srv.URL},
 		alert.WithConcurrency(1),
-		alert.WithTimeout(50*time.Millisecond),
+		alert.WithTimeout(time.Second),
 		alert.WithBackoff(5*time.Millisecond, 10*time.Millisecond, 3),
 	)
 	require.NoError(t, err)
@@ -1070,6 +1531,7 @@ func TestFanoutClient_OversizedAlertRejectedWithoutEvictingQueuedItems(t *testin
 	)
 	require.NoError(t, err)
 	epID := fc.EndpointIDs()[0]
+	beforeOversized := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOversized))
 	beforeOverflow := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow))
 
 	require.NoError(t, fc.Open(context.Background()))
@@ -1095,14 +1557,14 @@ func TestFanoutClient_OversizedAlertRejectedWithoutEvictingQueuedItems(t *testin
 	}
 	require.Equal(t, float64(3), metricValue(t, metrics.EndpointQueueDepth.WithLabelValues(epID)))
 
-	// Enqueue an oversized (> 16 MiB) alert inside a tracked evaluation that also emits a throttled summary.
+	// Enqueue an oversized (> 200 KiB) alert inside a tracked evaluation that also emits a throttled summary.
 	evalID := fc.BeginEvaluation(alert.EvalMeta{
 		Namespace:   "ns",
 		Name:        "oversized-rule",
 		Destination: "dest",
 		Region:      "eastus",
 	})
-	oversizedPayload := strings.Repeat("X", alert.DefaultMaxQueueBytes+1024)
+	oversizedPayload := strings.Repeat("X", alert.DefaultMaxAlertBytes)
 	require.NoError(t, fc.EnqueueEvaluation(context.Background(), evalID, alert.Alert{
 		Title:       "oversized-row",
 		Description: oversizedPayload,
@@ -1113,7 +1575,8 @@ func TestFanoutClient_OversizedAlertRejectedWithoutEvictingQueuedItems(t *testin
 
 	// Oversized row is rejected immediately without evicting any of queued-1..3, and its eval ref is decremented
 	// so SealEvaluation immediately enqueues the summary item behind queued-1..3 (depth = 4).
-	require.Equal(t, beforeOverflow+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow)))
+	require.Equal(t, beforeOversized+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOversized)))
+	require.Equal(t, beforeOverflow, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow)))
 	require.Equal(t, float64(4), metricValue(t, metrics.EndpointQueueDepth.WithLabelValues(epID)))
 
 	releaseOnce()

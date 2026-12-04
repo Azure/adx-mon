@@ -7,7 +7,7 @@ This page summarizes all Custom Resource Definitions (CRDs) managed by adx-mon, 
 | ADXCluster    | Azure Data Explorer cluster (provisioned or existing, supports federation/partitioning) | clusterName, endpoint, databases, provision, role, federation | [ADXCluster Controller](adxcluster-controller.md) |
 | Ingestor      | Ingests telemetry from collectors, manages WAL, uploads to ADX | image, replicas, endpoint, exposeExternally, adxClusterSelector | [Operator Design](designs/operator.md#ingestor-crd) |
 | Collector     | Collects metrics/logs/traces, forwards to Ingestor | image, ingestorEndpoint | [Operator Design](designs/operator.md#collector-crd) |
-| Alerter       | Runs alert rules, sends notifications        | image, notificationEndpoint, adxClusterSelector | [Operator Design](designs/operator.md#alerter-crd) |
+| Alerter       | Runs alert rules, sends notifications        | image, notificationEndpoints, adxClusterSelector | [Operator Design](designs/operator.md#alerter-crd) |
 | SummaryRule   | Automates periodic KQL aggregations with async operation tracking, time window management, cluster label substitutions, criteria-based execution, and historical backfill | database, name, body, table, interval, criteria, backfill | [Summary Rules](designs/summary-rules.md#crd) |
 | MetricsExporter | Executes KQL queries and exports results as metrics to OTLP endpoints | database, body, interval, transform, criteria | [Kusto-to-Metrics](designs/kusto-to-metrics.md) |
 | Function      | Defines KQL functions/views for ADX          | name, body, database, table, isView, parameters | [Schema ETL](designs/schema-etl.md#crd) |
@@ -132,17 +132,32 @@ metadata:
   name: prod-alerter
 spec:
   image: "ghcr.io/azure/adx-mon/alerter:v1.0.0"
-  notificationEndpoint: "http://alerter-endpoint"
+  notificationEndpoints:
+    - "http://alerter-endpoint"
   adxClusterSelector:
     matchLabels:
       app: adx-mon
 ```
 **Key Fields:**
 - `image`: Container image for the alerter.
-- `notificationEndpoint`: Where to send alert notifications.
+- `notificationEndpoints`: Endpoints that receive alert notifications. Every notification is sent to each of them.
+- `notificationEndpoint`: Deprecated single endpoint. Set exactly one of `notificationEndpoint` and `notificationEndpoints`.
 - `adxClusterSelector`: Label selector for target ADXCluster.
 
-**Intended Use:** Run scheduled KQL queries and send alerts to HTTP endpoints (e.g., Alertmanager, PagerDuty).
+**Migrating from `notificationEndpoint`:** move the URL into a one-item `notificationEndpoints` list and remove `notificationEndpoint`.
+```yaml
+# Before (deprecated)
+spec:
+  notificationEndpoint: "http://alerter-endpoint"
+```
+```yaml
+# After
+spec:
+  notificationEndpoints:
+    - "http://alerter-endpoint"
+```
+
+**Intended Use:** Run scheduled KQL queries and send alerts to HTTP endpoints (e.g., Alertmanager, PagerDuty). Each `AlertRule` reports its query result in `status.status` and how its notifications were delivered in its `NotificationDelivery` condition; see [Notification Delivery and AlertRule Status](concepts.md#notification-delivery-and-alertrule-status).
 
 ---
 

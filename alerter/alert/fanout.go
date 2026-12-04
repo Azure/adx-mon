@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,11 +30,12 @@ const (
 	// DefaultDrainTimeout is the maximum time Close waits for queued and in-flight deliveries to drain.
 	DefaultDrainTimeout = 50 * time.Second
 
-	// DefaultMaxQueueItems is the maximum number of queued notifications waiting per endpoint.
-	DefaultMaxQueueItems = 1024
+	// DefaultMaxQueueItems is the maximum number of queued notifications waiting per endpoint. It absorbs
+	// one tick in which every default query slot returns the default row cap (10 x 25 = 250 notifications).
+	DefaultMaxQueueItems = 256
 
-	// DefaultMaxQueueBytes is the maximum total serialized payload bytes queued per endpoint (16 MiB).
-	DefaultMaxQueueBytes = 16 << 20
+	// DefaultMaxAlertBytes is the largest serialized alert payload accepted for delivery (200 KiB).
+	DefaultMaxAlertBytes = 200 * 1024
 
 	// DefaultMaxItemAge is the maximum age (TTL) of a notification from enqueue time before it is dropped.
 	DefaultMaxItemAge = 5 * time.Minute
@@ -55,6 +57,7 @@ const (
 	OutcomePermanentError = "permanent_error"
 
 	DropReasonOverflow         = "overflow"
+	DropReasonOversized        = "oversized"
 	DropReasonTTLExpired       = "ttl_expired"
 	DropReasonRetriesExhausted = "retries_exhausted"
 	DropReasonPermanentError   = "permanent_error"
@@ -171,6 +174,78 @@ type EvalMeta struct {
 	Destination       string
 	Region            string
 	BuildSummaryAlert func(suppressed []SuppressedAlert, totalSuppressed int, incomplete bool) Alert
+
+	// OnSettled, when set, is called once, outside all FanoutClient locks, after every endpoint that
+	// registered the evaluation has settled its rows and generated notices.
+	OnSettled func(EvalDeliverySummary)
+}
+
+// EndpointDeliveryOutcome is one endpoint's settled delivery result for an evaluation.
+type EndpointDeliveryOutcome struct {
+	// EndpointID is the endpoint's address as configured.
+	EndpointID string
+	// Attempted reports whether the evaluation handed this endpoint any notification.
+	Attempted bool
+	// Throttled reports whether the endpoint answered HTTP 429.
+	Throttled bool
+	// FailureReason is the first terminal drop reason (permanent_error, retries_exhausted,
+	// ttl_expired, overflow or oversized), or empty when no notification failed.
+	FailureReason string
+}
+
+// EvalDeliverySummary is the settled delivery result of one evaluation across every endpoint that registered it.
+type EvalDeliverySummary struct {
+	EvalID uint64
+	// Aborted reports that shutdown dropped or cut off part of the evaluation's delivery.
+	Aborted   bool
+	Endpoints []EndpointDeliveryOutcome
+}
+
+// evalTracker aggregates per-endpoint settlements into one EvalDeliverySummary per evaluation.
+type evalTracker struct {
+	mu   sync.Mutex
+	aggs map[uint64]*evalAggregate
+}
+
+type evalAggregate struct {
+	onSettled func(EvalDeliverySummary)
+	refs      int
+	summary   EvalDeliverySummary
+}
+
+func (t *evalTracker) open(evalID uint64, onSettled func(EvalDeliverySummary), refs int) {
+	t.mu.Lock()
+	t.aggs[evalID] = &evalAggregate{onSettled: onSettled, refs: refs, summary: EvalDeliverySummary{EvalID: evalID}}
+	t.mu.Unlock()
+}
+
+// release drops one reference on evalID, recording outcome when an endpoint settled it, and calls
+// OnSettled outside the lock once no reference remains.
+func (t *evalTracker) release(evalID uint64, outcome *EndpointDeliveryOutcome, aborted bool) {
+	t.mu.Lock()
+	agg, ok := t.aggs[evalID]
+	if !ok {
+		t.mu.Unlock()
+		return
+	}
+	if outcome != nil {
+		agg.summary.Endpoints = append(agg.summary.Endpoints, *outcome)
+	}
+	agg.summary.Aborted = agg.summary.Aborted || aborted
+	agg.refs--
+	if agg.refs > 0 {
+		t.mu.Unlock()
+		return
+	}
+	delete(t.aggs, evalID)
+	t.mu.Unlock()
+
+	slices.SortFunc(agg.summary.Endpoints, func(a, b EndpointDeliveryOutcome) int {
+		return strings.Compare(a.EndpointID, b.EndpointID)
+	})
+	if agg.onSettled != nil {
+		agg.onSettled(agg.summary)
+	}
 }
 
 // FanoutOption configures a FanoutClient.
@@ -182,7 +257,7 @@ type fanoutConfig struct {
 	workersPerEndpoint int
 	sender             Sender
 	maxQueueItems      int
-	maxQueueBytes      int
+	maxAlertBytes      int
 	maxItemAge         time.Duration
 	initialBackoff     time.Duration
 	maxBackoff         time.Duration
@@ -228,15 +303,6 @@ func WithMaxQueueItems(items int) FanoutOption {
 	return func(cfg *fanoutConfig) {
 		if items > 0 {
 			cfg.maxQueueItems = items
-		}
-	}
-}
-
-// WithMaxQueueBytes overrides the per-endpoint maximum queued payload byte budget.
-func WithMaxQueueBytes(maxBytes int) FanoutOption {
-	return func(cfg *fanoutConfig) {
-		if maxBytes > 0 {
-			cfg.maxQueueBytes = maxBytes
 		}
 	}
 }
@@ -345,6 +411,7 @@ func (h *ruleHealthTracker) recordFailure(rk ruleKey, endpointID string) {
 // HTTP 429 suppression and summary barriers.
 type FanoutClient struct {
 	queues       []*endpointQueue
+	evals        *evalTracker
 	drainTimeout time.Duration
 	clock        clock.Clock
 
@@ -375,7 +442,7 @@ func NewFanoutClient(baseAddrs []string, opts ...FanoutOption) (*FanoutClient, e
 		drainTimeout:       DefaultDrainTimeout,
 		workersPerEndpoint: DefaultWorkersPerEndpoint,
 		maxQueueItems:      DefaultMaxQueueItems,
-		maxQueueBytes:      DefaultMaxQueueBytes,
+		maxAlertBytes:      DefaultMaxAlertBytes,
 		maxItemAge:         DefaultMaxItemAge,
 		initialBackoff:     DefaultInitialBackoff,
 		maxBackoff:         DefaultMaxBackoff,
@@ -388,6 +455,7 @@ func NewFanoutClient(baseAddrs []string, opts ...FanoutOption) (*FanoutClient, e
 	}
 
 	health := newRuleHealthTracker()
+	evals := &evalTracker{aggs: make(map[uint64]*evalAggregate)}
 	queues := make([]*endpointQueue, len(endpoints))
 	for i, ep := range endpoints {
 		epSender := cfg.sender
@@ -400,12 +468,13 @@ func NewFanoutClient(baseAddrs []string, opts ...FanoutOption) (*FanoutClient, e
 			epSender = httpCli
 			ownClient = httpCli
 		}
-		queues[i] = newEndpointQueue(ep, epSender, ownClient, cfg, health)
+		queues[i] = newEndpointQueue(ep, epSender, ownClient, cfg, health, evals)
 		metrics.EndpointQueueDepth.WithLabelValues(ep.ID).Set(0)
 	}
 
 	return &FanoutClient{
 		queues:       queues,
+		evals:        evals,
 		drainTimeout: cfg.drainTimeout,
 		clock:        cfg.clock,
 	}, nil
@@ -512,6 +581,11 @@ func (f *FanoutClient) Close() error {
 			workerCancel()
 		}
 	case <-drainTimer.C():
+		for _, q := range f.queues {
+			q.mu.Lock()
+			q.stopped = true
+			q.mu.Unlock()
+		}
 		if workerCancel != nil {
 			workerCancel()
 		}
@@ -528,37 +602,47 @@ func (f *FanoutClient) Close() error {
 
 // Create enqueues a copy of alert into every configured endpoint's bounded queue.
 func (f *FanoutClient) Create(ctx context.Context, _ string, a Alert) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	f.mu.Lock()
-	closed := f.closed
-	f.mu.Unlock()
-	if closed {
-		return ErrClientClosed
-	}
-
-	sizeBytes := measureAlertBytes(a)
-	for _, q := range f.queues {
-		if err := q.enqueueEval(0, a, sizeBytes); err != nil {
-			return err
-		}
-	}
-	return nil
+	return f.enqueue(ctx, 0, a, false)
 }
 
 // BeginEvaluation allocates an evaluation ID and registers its metadata on every endpoint queue.
+// meta.OnSettled, if set, runs once every endpoint that registered the evaluation has settled it.
 func (f *FanoutClient) BeginEvaluation(meta EvalMeta) uint64 {
 	evalID := f.nextEvalID.Add(1)
+	// One reference per endpoint plus one held until registration finishes, so an endpoint that
+	// settles while the others register (shutdown sealing) cannot complete the evaluation early.
+	f.evals.open(evalID, meta.OnSettled, len(f.queues)+1)
 	for _, q := range f.queues {
-		q.beginEvaluation(evalID, meta)
+		if !q.beginEvaluation(evalID, meta) {
+			f.evals.release(evalID, nil, false)
+		}
 	}
+	f.evals.release(evalID, nil, false)
 	return evalID
+}
+
+// PendingEvaluations returns the number of evaluations whose delivery has not settled yet. It is
+// exported so the engine and service tests can check that every evaluation settles.
+func (f *FanoutClient) PendingEvaluations() int {
+	f.evals.mu.Lock()
+	defer f.evals.mu.Unlock()
+	return len(f.evals.aggs)
 }
 
 // EnqueueEvaluation enqueues an evaluation row alert across all configured endpoints,
 // suppressing it on any endpoint that has already received HTTP 429 for evalID.
 func (f *FanoutClient) EnqueueEvaluation(ctx context.Context, evalID uint64, a Alert) error {
+	return f.enqueue(ctx, evalID, a, false)
+}
+
+// EnqueueNotice enqueues a generated notice, such as a query-failure alert, inside evaluation evalID.
+// A notice is never suppressed by the evaluation's HTTP 429 state and never triggers a throttle
+// summary, but its own delivery outcome rolls into the evaluation's.
+func (f *FanoutClient) EnqueueNotice(ctx context.Context, evalID uint64, a Alert) error {
+	return f.enqueue(ctx, evalID, a, true)
+}
+
+func (f *FanoutClient) enqueue(ctx context.Context, evalID uint64, a Alert, notice bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -571,7 +655,7 @@ func (f *FanoutClient) EnqueueEvaluation(ctx context.Context, evalID uint64, a A
 
 	sizeBytes := measureAlertBytes(a)
 	for _, q := range f.queues {
-		if err := q.enqueueEval(evalID, a, sizeBytes); err != nil {
+		if err := q.enqueueEval(evalID, a, sizeBytes, notice); err != nil {
 			return err
 		}
 	}
@@ -579,23 +663,42 @@ func (f *FanoutClient) EnqueueEvaluation(ctx context.Context, evalID uint64, a A
 }
 
 // SealEvaluation marks the producer side of evalID complete on every endpoint.
-// If forceThrottled is true (e.g. Kusto row-cap overflow), all endpoints mark evalID throttled
-// and merge extraSuppressed into their summary. Once sealed && active == 0 on a throttled endpoint,
-// exact-1 notification-failure/<ns>/<name> summary POST is enqueued to that endpoint.
+// If forceThrottled is true (e.g. Kusto row-cap overflow), every endpoint owes a summary and
+// merges extraSuppressed into it, without marking the endpoint itself throttled. Once
+// sealed && active == 0 on an endpoint that owes one, exactly one notification-failure/<ns>/<name>
+// summary is enqueued to that endpoint inside the same evaluation.
 func (f *FanoutClient) SealEvaluation(evalID uint64, forceThrottled bool, extraSuppressed []SuppressedAlert, extraSuppressedTotal int, incomplete bool) {
 	for _, q := range f.queues {
-		q.sealEvaluation(evalID, forceThrottled, extraSuppressed, extraSuppressedTotal, incomplete)
+		q.sealEvaluation(evalID, forceThrottled, extraSuppressed, extraSuppressedTotal, incomplete, false)
+	}
+}
+
+// AbortEvaluation seals evalID on every endpoint when its producer stopped before finishing, such as
+// a rule worker stopped by shutdown or a rule change. What it queued is still delivered, but the
+// evaluation settles as aborted, so a partial evaluation never reports a healthy delivery.
+func (f *FanoutClient) AbortEvaluation(evalID uint64) {
+	for _, q := range f.queues {
+		q.sealEvaluation(evalID, false, nil, 0, true, true)
 	}
 }
 
 type queuedItem struct {
-	alert      Alert
-	rule       ruleKey
-	evalID     uint64
+	alert  Alert
+	rule   ruleKey
+	evalID uint64
+	// isSummary marks a generated notice (throttle summary or query-failure alert) carried inside
+	// its parent evaluation: never suppressed by the evaluation's 429 state.
 	isSummary  bool
 	sizeBytes  int
 	enqueuedAt time.Time
 	deadline   time.Time
+}
+
+// endpointSettlement is an endpoint's final outcome for an evaluation, reported by unlock.
+type endpointSettlement struct {
+	evalID  uint64
+	outcome EndpointDeliveryOutcome
+	aborted bool
 }
 
 type epEvalState struct {
@@ -608,6 +711,8 @@ type epEvalState struct {
 	incomplete        bool
 	suppressedTotal   int
 	suppressed        []SuppressedAlert
+	outcome           EndpointDeliveryOutcome
+	aborted           bool
 }
 
 func (st *epEvalState) addSuppressed(a Alert) {
@@ -641,7 +746,7 @@ type endpointQueue struct {
 	workers        int
 	requestTimeout time.Duration
 	maxQueueItems  int
-	maxQueueBytes  int
+	maxAlertBytes  int
 	maxItemAge     time.Duration
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
@@ -649,19 +754,21 @@ type endpointQueue struct {
 	clock          clock.Clock
 	jitterFn       func(base time.Duration) time.Duration
 	health         *ruleHealthTracker
+	evals          *evalTracker
 
-	mu          sync.Mutex
-	queue       []queuedItem
-	head        int
-	queuedBytes int
-	closing     bool
-	evalStates  map[uint64]*epEvalState
+	mu         sync.Mutex
+	queue      []queuedItem
+	head       int
+	closing    bool
+	stopped    bool // set at the drain deadline, before the workers are cancelled
+	evalStates map[uint64]*epEvalState
+	settled    []endpointSettlement
 
 	notifyCh  chan struct{}
 	closingCh chan struct{}
 }
 
-func newEndpointQueue(ep Endpoint, sender Sender, ownClient *Client, cfg *fanoutConfig, health *ruleHealthTracker) *endpointQueue {
+func newEndpointQueue(ep Endpoint, sender Sender, ownClient *Client, cfg *fanoutConfig, health *ruleHealthTracker, evals *evalTracker) *endpointQueue {
 	return &endpointQueue{
 		endpoint:       ep,
 		sender:         sender,
@@ -669,7 +776,7 @@ func newEndpointQueue(ep Endpoint, sender Sender, ownClient *Client, cfg *fanout
 		workers:        cfg.workersPerEndpoint,
 		requestTimeout: cfg.requestTimeout,
 		maxQueueItems:  cfg.maxQueueItems,
-		maxQueueBytes:  cfg.maxQueueBytes,
+		maxAlertBytes:  cfg.maxAlertBytes,
 		maxItemAge:     cfg.maxItemAge,
 		initialBackoff: cfg.initialBackoff,
 		maxBackoff:     cfg.maxBackoff,
@@ -677,6 +784,7 @@ func newEndpointQueue(ep Endpoint, sender Sender, ownClient *Client, cfg *fanout
 		clock:          cfg.clock,
 		jitterFn:       cfg.jitterFn,
 		health:         health,
+		evals:          evals,
 		evalStates:     make(map[uint64]*epEvalState),
 		notifyCh:       make(chan struct{}, 1),
 		closingCh:      make(chan struct{}),
@@ -697,15 +805,51 @@ func (q *endpointQueue) updateDepthGaugeLocked() {
 	metrics.EndpointQueueDepth.WithLabelValues(q.endpoint.ID).Set(float64(q.queueLenLocked()))
 }
 
-func (q *endpointQueue) beginEvaluation(evalID uint64, meta EvalMeta) {
-	q.mu.Lock()
-	if !q.closing {
-		q.evalStates[evalID] = &epEvalState{meta: meta}
-	}
+// unlock releases q.mu, then reports the evaluations that settled while it was held, so the
+// evaluation tracker and OnSettled callbacks never run under a queue lock.
+func (q *endpointQueue) unlock() {
+	settled := q.settled
+	q.settled = nil
 	q.mu.Unlock()
+	for _, s := range settled {
+		q.evals.release(s.evalID, &s.outcome, s.aborted)
+	}
 }
 
-func (q *endpointQueue) enqueueEval(evalID uint64, a Alert, sizeBytes int) error {
+// beginEvaluation registers evalID on this endpoint and reports whether it did; a closing
+// endpoint takes no new evaluations.
+func (q *endpointQueue) beginEvaluation(evalID uint64, meta EvalMeta) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closing {
+		return false
+	}
+	q.evalStates[evalID] = &epEvalState{meta: meta, outcome: EndpointDeliveryOutcome{EndpointID: q.endpoint.ID}}
+	return true
+}
+
+// markEvalLocked records an item's terminal result on its evaluation's outcome for this endpoint:
+// "" for a delivery, throttled for HTTP 429, shutdown for an aborted delivery, any other reason as a
+// failure. Must be called with q.mu held.
+func (q *endpointQueue) markEvalLocked(evalID uint64, reason string) {
+	st, ok := q.evalStates[evalID]
+	if !ok {
+		return
+	}
+	switch reason {
+	case "":
+	case DropReasonThrottled:
+		st.outcome.Throttled = true
+	case DropReasonShutdown:
+		st.aborted = true
+	default:
+		if st.outcome.FailureReason == "" {
+			st.outcome.FailureReason = reason
+		}
+	}
+}
+
+func (q *endpointQueue) enqueueEval(evalID uint64, a Alert, sizeBytes int, notice bool) error {
 	q.mu.Lock()
 	if q.closing {
 		q.mu.Unlock()
@@ -713,17 +857,17 @@ func (q *endpointQueue) enqueueEval(evalID uint64, a Alert, sizeBytes int) error
 	}
 
 	var rk ruleKey
-	if evalID != 0 {
-		if st, ok := q.evalStates[evalID]; ok {
-			rk = ruleKey{namespace: st.meta.Namespace, name: st.meta.Name}
-			if st.endpointThrottled {
-				st.addSuppressed(a)
-				q.mu.Unlock()
-				q.recordDrop(rk, DropReasonThrottled, false)
-				return nil
-			}
-			st.active++
+	if st, ok := q.evalStates[evalID]; ok {
+		rk = ruleKey{namespace: st.meta.Namespace, name: st.meta.Name}
+		st.outcome.Attempted = true
+		// An oversized row is rejected as oversized below even on a throttled endpoint.
+		if st.endpointThrottled && !notice && sizeBytes <= q.maxAlertBytes {
+			st.addSuppressed(a)
+			q.unlock()
+			q.recordDrop(rk, DropReasonThrottled, false)
+			return nil
 		}
+		st.active++
 	}
 	if rk.namespace == "" {
 		rk = parseRuleFromSource(a.Source)
@@ -734,12 +878,13 @@ func (q *endpointQueue) enqueueEval(evalID uint64, a Alert, sizeBytes int) error
 		alert:      cloneAlert(a),
 		rule:       rk,
 		evalID:     evalID,
+		isSummary:  notice,
 		sizeBytes:  sizeBytes,
 		enqueuedAt: now,
 		deadline:   now.Add(q.maxItemAge),
 	}
 	evicted, anyQueued := q.enqueueItemsLocked([]queuedItem{item})
-	q.mu.Unlock()
+	q.unlock()
 
 	for _, ev := range evicted {
 		q.logAndCountOverflowDrop(ev)
@@ -750,26 +895,29 @@ func (q *endpointQueue) enqueueEval(evalID uint64, a Alert, sizeBytes int) error
 	return nil
 }
 
-// enqueueItemsLocked iteratively appends items (and any summary alerts unlocked if an evicted item
-// drops a sealed throttled evaluation's active count to zero) while enforcing maxQueueItems and
-// maxQueueBytes by dropping the oldest queued items without cancelling in-flight HTTP attempts.
-// Must be called with q.mu held.
+// enqueueItemsLocked iteratively appends items (and any summary alerts unlocked if a dropped item
+// drops a sealed throttled evaluation's active count to zero). An item over maxAlertBytes is rejected
+// before it can evict anything; otherwise maxQueueItems is enforced by dropping the oldest queued
+// items without cancelling in-flight HTTP attempts. Each drop fails its own evaluation on this
+// endpoint. Must be called with q.mu held.
 func (q *endpointQueue) enqueueItemsLocked(pending []queuedItem) (evicted []queuedItem, anyQueued bool) {
 	for len(pending) > 0 {
 		item := pending[0]
 		pending = pending[1:]
 
-		if item.sizeBytes > q.maxQueueBytes {
+		if item.sizeBytes > q.maxAlertBytes {
 			evicted = append(evicted, item)
+			q.markEvalLocked(item.evalID, DropReasonOversized)
 			if summary := q.decrementEvalOnlyLocked(item.evalID); summary != nil {
 				pending = append(pending, *summary)
 			}
 			continue
 		}
 
-		for q.queueLenLocked() > 0 && (q.queueLenLocked() >= q.maxQueueItems || q.queuedBytes+item.sizeBytes > q.maxQueueBytes) {
+		for q.queueLenLocked() >= q.maxQueueItems {
 			dropped := q.popHeadRawLocked()
 			evicted = append(evicted, dropped)
+			q.markEvalLocked(dropped.evalID, DropReasonOverflow)
 			if summary := q.decrementEvalOnlyLocked(dropped.evalID); summary != nil {
 				pending = append(pending, *summary)
 			}
@@ -782,7 +930,6 @@ func (q *endpointQueue) enqueueItemsLocked(pending []queuedItem) (evicted []queu
 			q.head = 0
 		}
 		q.queue = append(q.queue, item)
-		q.queuedBytes += item.sizeBytes
 		anyQueued = true
 	}
 	q.updateDepthGaugeLocked()
@@ -793,27 +940,26 @@ func (q *endpointQueue) popHeadRawLocked() queuedItem {
 	item := q.queue[q.head]
 	q.queue[q.head] = queuedItem{}
 	q.head++
-	q.queuedBytes -= item.sizeBytes
 	if q.head == len(q.queue) {
 		q.queue = q.queue[:0]
 		q.head = 0
-		q.queuedBytes = 0
 	}
 	return item
 }
 
 func (q *endpointQueue) logAndCountOverflowDrop(dropped queuedItem) {
-	q.recordDrop(dropped.rule, DropReasonOverflow, true)
-	if dropped.sizeBytes > q.maxQueueBytes {
-		logger.Warnf("Notification payload size (%d bytes) exceeds maxQueueBytes (%d) for %s; dropped oversized alert %q (source=%s)",
-			dropped.sizeBytes, q.maxQueueBytes, q.endpoint.ID, dropped.alert.Title, dropped.alert.Source)
+	if dropped.sizeBytes > q.maxAlertBytes {
+		q.recordDrop(dropped.rule, DropReasonOversized, true)
+		logger.Warnf("Notification payload size (%d bytes) exceeds the %d byte limit for %s; dropped oversized alert %q (source=%s)",
+			dropped.sizeBytes, q.maxAlertBytes, q.endpoint.ID, dropped.alert.Title, dropped.alert.Source)
 		return
 	}
-	logger.Warnf("Notification queue overflow (maxItems=%d maxBytes=%d) for %s; dropped oldest queued alert %q (source=%s)",
-		q.maxQueueItems, q.maxQueueBytes, q.endpoint.ID, dropped.alert.Title, dropped.alert.Source)
+	q.recordDrop(dropped.rule, DropReasonOverflow, true)
+	logger.Warnf("Notification queue overflow (maxItems=%d) for %s; dropped oldest queued alert %q (source=%s)",
+		q.maxQueueItems, q.endpoint.ID, dropped.alert.Title, dropped.alert.Source)
 }
 
-func (q *endpointQueue) sealEvaluation(evalID uint64, forceThrottled bool, extraSuppressed []SuppressedAlert, extraSuppressedTotal int, incomplete bool) {
+func (q *endpointQueue) sealEvaluation(evalID uint64, forceThrottled bool, extraSuppressed []SuppressedAlert, extraSuppressedTotal int, incomplete, aborted bool) {
 	var evicted []queuedItem
 	var summaryQueued bool
 
@@ -831,10 +977,13 @@ func (q *endpointQueue) sealEvaluation(evalID uint64, forceThrottled bool, extra
 	if incomplete {
 		st.incomplete = true
 	}
+	if aborted {
+		st.aborted = true
+	}
 	st.mergeExtra(extraSuppressed, extraSuppressedTotal)
 	st.sealed = true
 	evicted, summaryQueued = q.maybeEmitEvalSummaryLocked(evalID, st)
-	q.mu.Unlock()
+	q.unlock()
 
 	for _, ev := range evicted {
 		q.logAndCountOverflowDrop(ev)
@@ -874,22 +1023,32 @@ func (q *endpointQueue) maybeEmitEvalSummaryLocked(evalID uint64, st *epEvalStat
 	return q.enqueueItemsLocked([]queuedItem{*summary})
 }
 
+// prepareEvalSummaryLocked is the single point where an endpoint settles an evaluation. Once the
+// evaluation is sealed and has no active items it either returns the evaluation's one throttle
+// summary, tracked as one more active item under the same evalID, or deletes the endpoint's state
+// and queues its settlement for unlock to report. A summary still owed after the drain deadline is
+// never queued: no worker is left to send it, and queueing it could evict another evaluation's
+// notification, so the evaluation settles as cut off by shutdown. Must be called with q.mu held.
 func (q *endpointQueue) prepareEvalSummaryLocked(evalID uint64, st *epEvalState) *queuedItem {
 	if !st.sealed || st.active != 0 {
 		return nil
 	}
-	delete(q.evalStates, evalID)
-	if !st.summaryRequired || st.summarySent {
+	owesSummary := st.summaryRequired && !st.summarySent
+	if !owesSummary || q.stopped {
+		delete(q.evalStates, evalID)
+		q.settled = append(q.settled, endpointSettlement{evalID: evalID, outcome: st.outcome, aborted: st.aborted || owesSummary})
 		return nil
 	}
 	st.summarySent = true
+	st.active++
+	st.outcome.Attempted = true
 
 	summaryAlert := buildEvalSummaryAlert(st.meta, st.suppressed, st.suppressedTotal, st.incomplete)
 	now := q.clock.Now()
 	return &queuedItem{
 		alert:      cloneAlert(summaryAlert),
 		rule:       ruleKey{namespace: st.meta.Namespace, name: st.meta.Name},
-		evalID:     0,
+		evalID:     evalID,
 		isSummary:  true,
 		sizeBytes:  measureAlertBytes(summaryAlert),
 		enqueuedAt: now,
@@ -942,10 +1101,12 @@ func (q *endpointQueue) beginClose() {
 		return
 	}
 	q.closing = true
-	// Seal any unsealed evaluations so they do not hang waiting for a stopped producer.
+	// Seal any unsealed evaluations so they do not hang waiting for a stopped producer. Their
+	// producer was cut off, so their delivery is incomplete.
 	for evalID, st := range q.evalStates {
 		if !st.sealed {
 			st.sealed = true
+			st.aborted = true
 			ev, sq := q.maybeEmitEvalSummaryLocked(evalID, st)
 			evicted = append(evicted, ev...)
 			if sq {
@@ -954,7 +1115,7 @@ func (q *endpointQueue) beginClose() {
 		}
 	}
 	close(q.closingCh)
-	q.mu.Unlock()
+	q.unlock()
 
 	for _, ev := range evicted {
 		q.logAndCountOverflowDrop(ev)
@@ -964,15 +1125,20 @@ func (q *endpointQueue) beginClose() {
 	}
 }
 
+// dropRemainingOnShutdown drops what is still queued once workers have stopped and settles every
+// remaining evaluation as aborted, without emitting summaries.
 func (q *endpointQueue) dropRemainingOnShutdown() {
 	q.mu.Lock()
 	var remaining []queuedItem
 	for q.queueLenLocked() > 0 {
 		remaining = append(remaining, q.popHeadRawLocked())
 	}
+	for evalID, st := range q.evalStates {
+		q.settled = append(q.settled, endpointSettlement{evalID: evalID, outcome: st.outcome, aborted: true})
+	}
 	clear(q.evalStates)
 	q.updateDepthGaugeLocked()
-	q.mu.Unlock()
+	q.unlock()
 
 	for _, item := range remaining {
 		q.recordDrop(item.rule, DropReasonShutdown, false)
@@ -1019,7 +1185,7 @@ func (q *endpointQueue) nextItem(workerCtx context.Context) (queuedItem, bool) {
 		now := q.clock.Now()
 		for q.queueLenLocked() > 0 {
 			cand := q.popHeadRawLocked()
-			if cand.evalID != 0 {
+			if cand.evalID != 0 && !cand.isSummary {
 				if st, ok := q.evalStates[cand.evalID]; ok && st.endpointThrottled {
 					st.addSuppressed(cand.alert)
 					ev, sq := q.decrementEvalActiveLocked(cand.evalID)
@@ -1032,6 +1198,7 @@ func (q *endpointQueue) nextItem(workerCtx context.Context) (queuedItem, bool) {
 				}
 			}
 			if !now.Before(cand.deadline) {
+				q.markEvalLocked(cand.evalID, DropReasonTTLExpired)
 				ev, sq := q.decrementEvalActiveLocked(cand.evalID)
 				evicted = append(evicted, ev...)
 				if sq {
@@ -1051,7 +1218,7 @@ func (q *endpointQueue) nextItem(workerCtx context.Context) (queuedItem, bool) {
 		if !hasChosen && q.closing {
 			shouldExit = true
 		}
-		q.mu.Unlock()
+		q.unlock()
 
 		for _, s := range skipped {
 			q.recordDrop(s.rule, s.reason, s.health)
@@ -1085,7 +1252,7 @@ func (q *endpointQueue) deliverItem(workerCtx context.Context, item queuedItem) 
 			return
 		}
 
-		if item.evalID != 0 && q.isEvalThrottled(item.evalID) {
+		if item.evalID != 0 && !item.isSummary && q.isEvalThrottled(item.evalID) {
 			q.recordEvalSuppressedInFlight(item)
 			return
 		}
@@ -1104,7 +1271,9 @@ func (q *endpointQueue) deliverItem(workerCtx context.Context, item queuedItem) 
 			q.finishItem(item, DropReasonTTLExpired, true)
 			return
 		}
-		if workerCtx.Err() != nil && !timedOut {
+		// A failure or 429 the receiver already answered counts even when shutdown cut off reading
+		// the rest of its response, and so does a 5xx on the last allowed attempt.
+		if workerCtx.Err() != nil && !timedOut && !receiverRejected(err, attempt >= q.maxRetries) {
 			q.finishItem(item, DropReasonShutdown, false)
 			return
 		}
@@ -1129,7 +1298,7 @@ func (q *endpointQueue) deliverItem(workerCtx context.Context, item queuedItem) 
 		}
 		if err == nil {
 			q.health.recordSuccess(item.rule, q.endpoint.ID)
-			q.finishEvalRef(item.evalID)
+			q.finishEvalRef(item.evalID, "")
 			metrics.NotificationsSentTotal.WithLabelValues(q.endpoint.ID, OutcomeSuccess).Inc()
 			return
 		}
@@ -1229,7 +1398,7 @@ func (q *endpointQueue) recordEvalSuppressedInFlight(item queuedItem) {
 		st.addSuppressed(item.alert)
 	}
 	evicted, summaryQueued = q.decrementEvalActiveLocked(item.evalID)
-	q.mu.Unlock()
+	q.unlock()
 
 	q.recordDrop(item.rule, DropReasonThrottled, false)
 	for _, ev := range evicted {
@@ -1245,6 +1414,11 @@ func (q *endpointQueue) handleHTTP429(item queuedItem) {
 		q.recordDrop(item.rule, DropReasonThrottled, false)
 		return
 	}
+	if item.isSummary {
+		// A 429 on a generated notice marks its evaluation throttled but never triggers another summary.
+		q.finishItem(item, DropReasonThrottled, false)
+		return
+	}
 
 	var sweptCount int
 	var evicted []queuedItem
@@ -1254,11 +1428,12 @@ func (q *endpointQueue) handleHTTP429(item queuedItem) {
 	if st, ok := q.evalStates[item.evalID]; ok {
 		st.endpointThrottled = true
 		st.summaryRequired = true
+		st.outcome.Throttled = true
 		st.addSuppressed(item.alert)
 		sweptCount = q.sweepQueuedEvalItemsLocked(item.evalID, st)
 	}
 	evicted, summaryQueued = q.decrementEvalActiveLocked(item.evalID)
-	q.mu.Unlock()
+	q.unlock()
 
 	for range sweptCount + 1 {
 		q.recordDrop(item.rule, DropReasonThrottled, false)
@@ -1271,6 +1446,8 @@ func (q *endpointQueue) handleHTTP429(item queuedItem) {
 	}
 }
 
+// sweepQueuedEvalItemsLocked suppresses the evaluation's queued rows after an HTTP 429; generated
+// notices stay queued.
 func (q *endpointQueue) sweepQueuedEvalItemsLocked(evalID uint64, st *epEvalState) int {
 	if q.queueLenLocked() == 0 {
 		return 0
@@ -1279,9 +1456,8 @@ func (q *endpointQueue) sweepQueuedEvalItemsLocked(evalID uint64, st *epEvalStat
 	swept := 0
 	for i := q.head; i < len(q.queue); i++ {
 		it := q.queue[i]
-		if it.evalID == evalID {
+		if it.evalID == evalID && !it.isSummary {
 			st.addSuppressed(it.alert)
-			q.queuedBytes -= it.sizeBytes
 			if st.active > 0 {
 				st.active--
 			}
@@ -1296,7 +1472,6 @@ func (q *endpointQueue) sweepQueuedEvalItemsLocked(evalID uint64, st *epEvalStat
 	if q.head == len(q.queue) {
 		q.queue = q.queue[:0]
 		q.head = 0
-		q.queuedBytes = 0
 	}
 	if swept > 0 {
 		q.updateDepthGaugeLocked()
@@ -1306,16 +1481,19 @@ func (q *endpointQueue) sweepQueuedEvalItemsLocked(evalID uint64, st *epEvalStat
 
 func (q *endpointQueue) finishItem(item queuedItem, dropReason string, markUnhealthy bool) {
 	q.recordDrop(item.rule, dropReason, markUnhealthy)
-	q.finishEvalRef(item.evalID)
+	q.finishEvalRef(item.evalID, dropReason)
 }
 
-func (q *endpointQueue) finishEvalRef(evalID uint64) {
+// finishEvalRef records an item's result (reason "" for a delivery) on its evaluation and releases
+// the item's reference.
+func (q *endpointQueue) finishEvalRef(evalID uint64, reason string) {
 	if evalID == 0 {
 		return
 	}
 	q.mu.Lock()
+	q.markEvalLocked(evalID, reason)
 	evicted, summaryQueued := q.decrementEvalActiveLocked(evalID)
-	q.mu.Unlock()
+	q.unlock()
 
 	for _, ev := range evicted {
 		q.logAndCountOverflowDrop(ev)
@@ -1363,6 +1541,13 @@ func (q *endpointQueue) jitteredBackoff(attempt int) time.Duration {
 
 type retryClassifier interface {
 	Retryable() bool
+}
+
+// receiverRejected reports whether err is a final answer from the receiver: HTTP 429, a status that
+// is not retried, or any status on the last allowed attempt.
+func receiverRejected(err error, lastAttempt bool) bool {
+	var statusErr *StatusError
+	return errors.Is(err, ErrTooManyRequests) || errors.As(err, &statusErr) && (lastAttempt || !statusErr.Retryable())
 }
 
 func isRetryableDeliveryError(err error, timedOut bool) bool {

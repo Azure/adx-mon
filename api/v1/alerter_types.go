@@ -19,6 +19,8 @@ type AlerterSpec struct {
 	//+kubebuilder:validation:MinLength=1
 	// NotificationEndpoint is the URI where alert notifications will be sent.
 	// Exactly one of notificationEndpoint or notificationEndpoints must be specified.
+	//
+	// Deprecated: Use notificationEndpoints instead. Move the single URL into a one-item notificationEndpoints list and remove notificationEndpoint.
 	NotificationEndpoint string `json:"notificationEndpoint,omitempty"`
 
 	//+kubebuilder:validation:Optional

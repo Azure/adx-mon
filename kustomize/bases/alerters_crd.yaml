@@ -113,6 +113,8 @@ spec:
                 description: |-
                   NotificationEndpoint is the URI where alert notifications will be sent.
                   Exactly one of notificationEndpoint or notificationEndpoints must be specified.
+
+                  Deprecated: Use notificationEndpoints instead. Move the single URL into a one-item notificationEndpoints list and remove notificationEndpoint.
                 format: uri
                 minLength: 1
                 type: string

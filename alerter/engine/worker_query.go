@@ -195,12 +195,12 @@ func (e *worker) executeQueryAttempt(ctx context.Context, retry *queryRetryState
 		return result
 	}
 	if evalCli, ok := e.alertCli.(EvaluationAlertCli); ok {
-		if retry.evalID != 0 {
-			evalCli.SealEvaluation(retry.evalID, false, nil, 0, false)
-			retry.evalID = 0
+		// A retry of the scheduled query stays in the evaluation its first attempt opened, so the
+		// scheduled evaluation settles once.
+		if retry.evalID == 0 {
+			retry.evalID = evalCli.BeginEvaluation(e.buildEvalMeta(retry.queryContext))
 		}
-		attemptEvalID = evalCli.BeginEvaluation(e.buildEvalMeta(retry.queryContext))
-		retry.evalID = attemptEvalID
+		attemptEvalID = retry.evalID
 	}
 	err, retry.evaluation.rows = e.kustoClient.Query(queryCtx, retry.queryContext, wrappedHandler)
 	transient := isTransientFailedRequest(err)
@@ -244,7 +244,7 @@ func (e *worker) buildEvalMeta(qc *QueryContext) alert.EvalMeta {
 	name := e.rule.Name
 	dest := e.rule.Destination
 	region := e.region
-	return alert.EvalMeta{
+	meta := alert.EvalMeta{
 		Namespace:   ns,
 		Name:        name,
 		Destination: dest,
@@ -267,4 +267,11 @@ func (e *worker) buildEvalMeta(qc *QueryContext) alert.EvalMeta {
 			}
 		},
 	}
+	if e.deliveryStatus != nil {
+		rule := e.rule
+		meta.OnSettled = func(summary alert.EvalDeliverySummary) {
+			e.deliveryStatus.submit(rule, summary)
+		}
+	}
+	return meta
 }
