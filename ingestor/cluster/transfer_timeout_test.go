@@ -13,9 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stalledPeerTransfer sends one batch of size bytes to a peer served by handler and returns how long the transfer
-// held its worker before giving up.
-func stalledPeerTransfer(t *testing.T, size int, handler func(w http.ResponseWriter, r *http.Request)) time.Duration {
+// timedTransfer sends one batch and reports how long it held a worker and whether the batch was removed.
+// The server stays open after handler returns so a handler that stalls the transfer does not implicitly respond.
+func timedTransfer(t *testing.T, size int, peerTransfer bool, handler http.HandlerFunc) (time.Duration, bool) {
 	t.Helper()
 	release := make(chan struct{})
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -26,10 +26,11 @@ func stalledPeerTransfer(t *testing.T, size int, handler func(w http.ResponseWri
 	defer close(release)
 
 	rep, err := NewReplicator(ReplicatorOpts{
-		Partitioner: &fakePartitioner{owner: "remote", addr: s.URL},
-		Health:      NewHealth(HealthOpts{}),
-		Hostname:    "local",
-		DisableGzip: true,
+		Partitioner:  &fakePartitioner{owner: "remote", addr: s.URL},
+		Health:       NewHealth(HealthOpts{}),
+		Hostname:     "local",
+		DisableGzip:  true,
+		PeerTransfer: peerTransfer,
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -49,8 +50,7 @@ func stalledPeerTransfer(t *testing.T, size int, handler func(w http.ResponseWri
 	start := time.Now()
 	rep.TransferQueue() <- batch
 	require.Eventually(t, batch.IsReleased, time.Minute, 10*time.Millisecond)
-	require.False(t, batch.IsRemoved())
-	return time.Since(start)
+	return time.Since(start), batch.IsRemoved()
 }
 
 // A peer that receives the body but never responds releases the worker after the response header timeout.
@@ -58,9 +58,10 @@ func TestReplicatorAbandonsPeerThatDoesNotRespond(t *testing.T) {
 	defer func(d time.Duration) { transferResponseHeaderTimeout = d }(transferResponseHeaderTimeout)
 	transferResponseHeaderTimeout = 500 * time.Millisecond
 
-	held := stalledPeerTransfer(t, 1024, func(w http.ResponseWriter, r *http.Request) {
+	held, removed := timedTransfer(t, 1024, false, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 	})
+	require.False(t, removed)
 	t.Logf("a peer that never responded held the worker for %s", held.Round(100*time.Millisecond))
 	require.Less(t, held, 3*time.Second)
 }
@@ -70,11 +71,27 @@ func TestReplicatorAbandonsPeerThatStopsReading(t *testing.T) {
 	defer func(d time.Duration, r int64) { transferBaseTimeout, transferMinBytesPerSecond = d, r }(transferBaseTimeout, transferMinBytesPerSecond)
 	transferBaseTimeout, transferMinBytesPerSecond = 500*time.Millisecond, 1<<30
 
-	held := stalledPeerTransfer(t, 32<<20, func(w http.ResponseWriter, r *http.Request) {
+	held, removed := timedTransfer(t, 32<<20, true, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = r.Body.Read(make([]byte, 1))
 	})
+	require.False(t, removed)
 	t.Logf("a peer that stopped reading a 32MB transfer held the worker for %s", held.Round(100*time.Millisecond))
 	require.Less(t, held, 3*time.Second)
+}
+
+func TestReplicatorCollectorTransferIgnoresSizeBasedDeadline(t *testing.T) {
+	defer func(d time.Duration) { transferBaseTimeout = d }(transferBaseTimeout)
+	transferBaseTimeout = 50 * time.Millisecond
+
+	_, removed := timedTransfer(t, 1024, false, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		// Respond after the peer deadline but before the response header timeout.
+		time.Sleep(250 * time.Millisecond)
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusAccepted)
+		_ = http.NewResponseController(w).Flush()
+	})
+	require.True(t, removed, "collector should accept the response after the peer deadline")
 }
 
 func TestTransferTimeoutScalesWithSize(t *testing.T) {
@@ -115,6 +132,7 @@ func TestTransferDeadlineExcludesConnectionWait(t *testing.T) {
 		Hostname:               "local",
 		MaxTransferConcurrency: 10,
 		DisableGzip:            true,
+		PeerTransfer:           true,
 	})
 	require.NoError(t, err)
 	ctx := t.Context()

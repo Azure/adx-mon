@@ -53,7 +53,7 @@ type ReplicatorOpts struct {
 	// DefaultQueuedReservedWorkersPercent.
 	QueuedReservedWorkersPercent int
 
-	// PeerTransfer marks transfers as sent by an ingestor, so the receiver counts them by sender.
+	// PeerTransfer marks ingestor-to-ingestor requests and enables size-based transfer deadlines.
 	PeerTransfer bool
 
 	// TransferLatency, if set, records the age of the oldest segment in each transferred batch by database.
@@ -305,14 +305,18 @@ func (r *replicator) send(ctx context.Context, batch *Batch, segments []wal.Segm
 			return nil
 		}
 
-		var size int64
-		for _, seg := range segments {
-			size += seg.Size
-		}
 		start := time.Now()
-		transferCtx, cancelTransfer := withTransferDeadline(ctx, size)
-		err = transferError(transferCtx, size, r.cli.Write(transferCtx, addr, filename, mr))
-		cancelTransfer()
+		if r.cli.opts.PeerTransfer {
+			var size int64
+			for _, seg := range segments {
+				size += seg.Size
+			}
+			transferCtx, cancelTransfer := withTransferDeadline(ctx, size)
+			err = transferError(transferCtx, size, r.cli.Write(transferCtx, addr, filename, mr))
+			cancelTransfer()
+		} else {
+			err = r.cli.Write(ctx, addr, filename, mr)
+		}
 		if r.transferOutcomes != nil {
 			r.transferOutcomes.WithLabelValues(transferOutcome(err)).Inc()
 		}
