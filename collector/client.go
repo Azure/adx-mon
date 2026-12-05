@@ -22,6 +22,7 @@ import (
 	prom_model "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
+	"k8s.io/utils/clock"
 )
 
 const (
@@ -35,8 +36,9 @@ type MetricsClient struct {
 	client    *http.Client
 	userAgent string
 
-	profilesMu sync.Mutex
-	profiles   map[string]*scrapeTLSProfileState
+	profileClock clock.WithTicker
+	profilesMu   sync.Mutex
+	profiles     map[string]*scrapeTLSProfileState
 
 	closing   chan struct{}
 	closeOnce sync.Once
@@ -98,6 +100,10 @@ func (c ClientOpts) WithDefaults() ClientOpts {
 }
 
 func NewMetricsClient(opts ClientOpts) (*MetricsClient, error) {
+	return newMetricsClient(opts, clock.RealClock{})
+}
+
+func newMetricsClient(opts ClientOpts, profileClock clock.WithTicker) (*MetricsClient, error) {
 	opts = opts.WithDefaults()
 	dialer := &net.Dialer{
 		Timeout: opts.DialTimeout,
@@ -146,13 +152,14 @@ func NewMetricsClient(opts ClientOpts) (*MetricsClient, error) {
 	}
 
 	c := &MetricsClient{
-		opts:      opts,
-		NodeName:  opts.NodeName,
-		transport: transport,
-		client:    httpClient,
-		userAgent: fmt.Sprintf("adx-mon-collector/%s", version.String()),
-		token:     token,
-		closing:   make(chan struct{}),
+		opts:         opts,
+		NodeName:     opts.NodeName,
+		transport:    transport,
+		client:       httpClient,
+		userAgent:    fmt.Sprintf("adx-mon-collector/%s", version.String()),
+		token:        token,
+		closing:      make(chan struct{}),
+		profileClock: profileClock,
 	}
 
 	if err := c.initProfiles(); err != nil {
@@ -160,8 +167,10 @@ func NewMetricsClient(opts ClientOpts) (*MetricsClient, error) {
 		return nil, err
 	}
 	if len(c.profiles) > 0 {
+		interval := c.opts.ScrapeTLSRefreshInterval
+		ticker := c.profileClock.NewTicker(interval)
 		c.wg.Add(1)
-		go c.refreshProfiles(c.opts.ScrapeTLSRefreshInterval)
+		go c.refreshProfiles(ticker, interval)
 	}
 
 	if token != "" {
@@ -274,7 +283,7 @@ func (c *MetricsClient) do(req *http.Request, target, profile string) (*http.Res
 		// The profile files became unusable since the last check and nothing was sent.  Stop advertising the profile
 		// until a later check finds usable files.  Target TLS and network errors leave the profile available.
 		c.profilesMu.Lock()
-		c.setProfileErrorLocked(profile, c.profiles[profile], fileErr, time.Now())
+		c.setProfileErrorLocked(profile, c.profiles[profile], fileErr, c.profileClock.Now())
 		c.profilesMu.Unlock()
 	}
 	return resp, err
@@ -314,7 +323,7 @@ func (c *MetricsClient) initProfiles() error {
 
 	c.profilesMu.Lock()
 	defer c.profilesMu.Unlock()
-	now := time.Now()
+	now := c.profileClock.Now()
 	for name, state := range c.profiles {
 		c.refreshProfileLocked(name, state, now)
 	}
@@ -323,15 +332,14 @@ func (c *MetricsClient) initProfiles() error {
 
 // refreshProfiles rechecks every profile once its refresh interval has passed, so the gauge also tracks profiles that
 // no target selects.  It stops when the client closes.
-func (c *MetricsClient) refreshProfiles(interval time.Duration) {
+func (c *MetricsClient) refreshProfiles(ticker clock.Ticker, interval time.Duration) {
 	defer c.wg.Done()
-	t := time.NewTicker(interval)
-	defer t.Stop()
+	defer ticker.Stop()
 	for {
 		select {
 		case <-c.closing:
 			return
-		case now := <-t.C:
+		case now := <-ticker.C():
 			if c.isClosed() {
 				return
 			}
@@ -368,7 +376,7 @@ func (c *MetricsClient) clientForProfile(target, profile string) (*http.Client, 
 	c.profilesMu.Lock()
 	defer c.profilesMu.Unlock()
 	state := c.profiles[profile]
-	if now := time.Now(); now.Sub(state.checked) >= c.opts.ScrapeTLSRefreshInterval {
+	if now := c.profileClock.Now(); now.Sub(state.checked) >= c.opts.ScrapeTLSRefreshInterval {
 		c.refreshProfileLocked(profile, state, now)
 	}
 	if state.err != nil {

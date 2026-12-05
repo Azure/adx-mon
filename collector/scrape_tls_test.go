@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/adx-mon/collector/scrapetls"
@@ -32,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	clocktesting "k8s.io/utils/clock/testing"
 )
 
 func scrapeTLSFixture(t *testing.T) (scrapetls.Profile, tls.Certificate) {
@@ -85,9 +87,10 @@ func useTrustedDefaultClient(c *MetricsClient, srv *httptest.Server, serverName,
 }
 
 func TestScrapeTLSMetricsFetchMethods(t *testing.T) {
-	profile, pair := scrapeTLSFixture(t)
+	const refreshInterval = time.Minute
 	for _, compressed := range []bool{false, true} {
 		t.Run(fmt.Sprint("gzip=", compressed), func(t *testing.T) {
+			profile, pair := scrapeTLSFixture(t)
 			srv := startScrapeTLSServer(t, pair, func(w http.ResponseWriter, r *http.Request) {
 				username, password, ok := r.BasicAuth()
 				if !ok || username != "synthetic-user" || password != "synthetic-password" {
@@ -112,11 +115,11 @@ func TestScrapeTLSMetricsFetchMethods(t *testing.T) {
 				}
 				fmt.Fprint(out, "# TYPE test_metric gauge\ntest_metric{source=\"synthetic\"} 42\n")
 			})
-			// Recheck files on every request so that restored credentials are adopted immediately.
-			c, err := NewMetricsClient(ClientOpts{
+			clk := clocktesting.NewFakeClock(time.Now())
+			c, err := newMetricsClient(ClientOpts{
 				ScrapeTLSProfiles:        map[string]scrapetls.Profile{"exporter": profile},
-				ScrapeTLSRefreshInterval: time.Nanosecond,
-			})
+				ScrapeTLSRefreshInterval: refreshInterval,
+			}, clk)
 			require.NoError(t, err)
 			defer c.Close()
 			ctx := context.Background()
@@ -124,9 +127,9 @@ func TestScrapeTLSMetricsFetchMethods(t *testing.T) {
 			// Trusted TLS without Basic auth must fail through both APIs.
 			useTrustedDefaultClient(c, srv, profile.ServerName, "")
 			_, err = c.FetchMetrics(srv.URL)
-			require.ErrorContains(t, err, "401")
+			require.ErrorContains(t, err, ": 401 Unauthorized")
 			_, err = c.FetchMetricsIterator(ctx, srv.URL)
-			require.ErrorContains(t, err, "401")
+			require.ErrorContains(t, err, ": 401 Unauthorized")
 
 			// The service account token is not sent with a profile.
 			useTrustedDefaultClient(c, srv, profile.ServerName, "synthetic-service-account-token")
@@ -150,33 +153,40 @@ func TestScrapeTLSMetricsFetchMethods(t *testing.T) {
 			require.ErrorContains(t, err, "unknown scrape TLS profile")
 
 			// Credentials are re-read on every request, and empty credentials are never sent.
+			// Include "401" in the URL to exercise errors that mention it without a response.
+			target := srv.URL + "/metrics/401"
+			checkCredentialFailure := func(wantUnauthorized bool) {
+				t.Helper()
+				// Advance only after the file change. The fetch checks the new state if the ticker hasn't done so yet.
+				clk.Step(refreshInterval)
+				_, fetchErr := c.FetchMetricsWithProfile(target, "exporter")
+				_, iteratorErr := c.FetchMetricsIteratorWithProfile(ctx, target, "exporter")
+				for _, err := range []error{fetchErr, iteratorErr} {
+					if wantUnauthorized {
+						require.ErrorContains(t, err, ": 401 Unauthorized")
+					} else {
+						var fileErr *scrapetls.FileError
+						require.ErrorAs(t, err, &fileErr)
+					}
+				}
+			}
 			for _, path := range []string{profile.UsernameFile, profile.PasswordFile} {
 				for _, value := range []string{"wrong", "", " \n"} {
 					require.NoError(t, os.WriteFile(path, []byte(value), 0600))
-					_, err = c.FetchMetricsWithProfile(srv.URL, "exporter")
-					require.Error(t, err)
-					require.Equal(t, value == "wrong", strings.Contains(err.Error(), "401"), err.Error())
-					_, err = c.FetchMetricsIteratorWithProfile(ctx, srv.URL, "exporter")
-					require.Error(t, err)
-					require.Equal(t, value == "wrong", strings.Contains(err.Error(), "401"), err.Error())
+					checkCredentialFailure(value == "wrong")
 				}
 				require.NoError(t, os.Remove(path))
-				_, err = c.FetchMetricsWithProfile(srv.URL, "exporter")
-				require.Error(t, err)
-				_, err = c.FetchMetricsIteratorWithProfile(ctx, srv.URL, "exporter")
-				require.Error(t, err)
+				checkCredentialFailure(false)
 				require.NoError(t, os.Mkdir(path, 0700))
-				_, err = c.FetchMetricsWithProfile(srv.URL, "exporter")
-				require.Error(t, err)
-				_, err = c.FetchMetricsIteratorWithProfile(ctx, srv.URL, "exporter")
-				require.Error(t, err)
+				checkCredentialFailure(false)
 				require.NoError(t, os.Remove(path))
 				value := "synthetic-user"
 				if path == profile.PasswordFile {
 					value = "synthetic-password"
 				}
 				require.NoError(t, os.WriteFile(path, []byte(value), 0600))
-				_, err = c.FetchMetricsWithProfile(srv.URL, "exporter")
+				clk.Step(refreshInterval)
+				_, err = c.FetchMetricsWithProfile(target, "exporter")
 				require.NoError(t, err)
 			}
 		})
@@ -448,6 +458,7 @@ func scrapeTLSInfoUsernames(t *testing.T, profile string) []string {
 
 func TestScrapeTLSUnavailableProfileFailsClosedAndRecovers(t *testing.T) {
 	const name = "unavailable-exporter"
+	const refreshInterval = time.Minute
 	profile, pair := scrapeTLSFixture(t)
 	var requests atomic.Int64
 	srv := startScrapeTLSServer(t, pair, func(w http.ResponseWriter, r *http.Request) {
@@ -471,10 +482,11 @@ func TestScrapeTLSUnavailableProfileFailsClosedAndRecovers(t *testing.T) {
 	}
 
 	// Missing files at startup do not fail the client.
-	c, err := NewMetricsClient(ClientOpts{
+	clk := clocktesting.NewFakeClock(time.Now())
+	c, err := newMetricsClient(ClientOpts{
 		ScrapeTLSProfiles:        map[string]scrapetls.Profile{name: profile},
-		ScrapeTLSRefreshInterval: time.Hour,
-	})
+		ScrapeTLSRefreshInterval: refreshInterval,
+	}, clk)
 	require.NoError(t, err)
 	defer c.Close()
 	// A trusted default client and bearer token must never be used instead.
@@ -500,17 +512,15 @@ func TestScrapeTLSUnavailableProfileFailsClosedAndRecovers(t *testing.T) {
 	// Files that appear later are adopted on the next retry.
 	restore()
 	failClosed()
-	c.profilesMu.Lock()
-	c.profiles[name].checked = time.Time{}
-	c.profilesMu.Unlock()
+	clk.Step(refreshInterval)
 	_, err = c.FetchMetricsWithProfile(srv.URL, name)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), requests.Load())
 	require.Equal(t, []string{"synthetic-user"}, scrapeTLSInfoUsernames(t, name))
 
 	// Rechecks follow username changes and drop the old series.
-	c.opts.ScrapeTLSRefreshInterval = time.Nanosecond
 	require.NoError(t, os.WriteFile(profile.UsernameFile, []byte("synthetic-user-g2\n"), 0600))
+	clk.Step(refreshInterval)
 	output.seriesLabels = nil
 	s.scrapeTarget(context.Background(), target)
 	require.Len(t, output.seriesLabels, 1)
@@ -521,8 +531,10 @@ func TestScrapeTLSUnavailableProfileFailsClosedAndRecovers(t *testing.T) {
 		restore()
 		require.NoError(t, os.Remove(path))
 		requests.Store(0)
+		clk.Step(refreshInterval)
 		failClosed()
 		restore()
+		clk.Step(refreshInterval)
 		_, err = c.FetchMetricsWithProfile(srv.URL, name)
 		require.NoError(t, err)
 		require.Equal(t, []string{"synthetic-user"}, scrapeTLSInfoUsernames(t, name))
@@ -533,16 +545,18 @@ func TestScrapeTLSUnavailableProfileFailsClosedAndRecovers(t *testing.T) {
 
 func TestScrapeTLSInvalidCredentialsBetweenChecks(t *testing.T) {
 	const name = "invalid-credentials-exporter"
+	const refreshInterval = time.Minute
 	profile, pair := scrapeTLSFixture(t)
 	var requests atomic.Int64
 	srv := startScrapeTLSServer(t, pair, func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		fmt.Fprint(w, "keep_metric 1\n")
 	})
-	c, err := NewMetricsClient(ClientOpts{
+	clk := clocktesting.NewFakeClock(time.Now())
+	c, err := newMetricsClient(ClientOpts{
 		ScrapeTLSProfiles:        map[string]scrapetls.Profile{name: profile},
-		ScrapeTLSRefreshInterval: time.Hour,
-	})
+		ScrapeTLSRefreshInterval: refreshInterval,
+	}, clk)
 	require.NoError(t, err)
 	defer c.Close()
 	_, err = c.FetchMetricsWithProfile(srv.URL, name)
@@ -571,9 +585,7 @@ func TestScrapeTLSInvalidCredentialsBetweenChecks(t *testing.T) {
 			require.NoError(t, os.WriteFile(profile.PasswordFile, []byte("synthetic-password"), 0600))
 			_, err = c.FetchMetricsWithProfile(srv.URL, name)
 			require.ErrorContains(t, err, "unavailable")
-			c.profilesMu.Lock()
-			c.profiles[name].checked = time.Time{}
-			c.profilesMu.Unlock()
+			clk.Step(refreshInterval)
 			_, err = c.FetchMetricsWithProfile(srv.URL, name)
 			require.NoError(t, err)
 			require.Equal(t, int64(1), requests.Load())
@@ -602,9 +614,7 @@ func TestScrapeTLSInvalidCredentialsBetweenChecks(t *testing.T) {
 			require.NoError(t, os.WriteFile(profile.CAFile, caPEM, 0600))
 			_, err = c.FetchMetricsWithProfile(srv.URL, name)
 			require.ErrorContains(t, err, "unavailable")
-			c.profilesMu.Lock()
-			c.profiles[name].checked = time.Time{}
-			c.profilesMu.Unlock()
+			clk.Step(refreshInterval)
 			_, err = c.FetchMetricsWithProfile(srv.URL, name)
 			require.NoError(t, err)
 			require.Equal(t, []string{"synthetic-user"}, scrapeTLSInfoUsernames(t, name))
@@ -622,9 +632,7 @@ func TestScrapeTLSInvalidCredentialsBetweenChecks(t *testing.T) {
 
 	// An invalid UTF-8 username found by a periodic check makes the profile unavailable instead of panicking.
 	require.NoError(t, os.WriteFile(profile.UsernameFile, []byte("synthetic-user\xff"), 0600))
-	c.profilesMu.Lock()
-	c.profiles[name].checked = time.Time{}
-	c.profilesMu.Unlock()
+	clk.Step(refreshInterval)
 	_, err = c.FetchMetricsWithProfile(srv.URL, name)
 	require.ErrorContains(t, err, "unavailable")
 	require.Empty(t, scrapeTLSInfoUsernames(t, name))
@@ -661,39 +669,44 @@ func TestScrapeTLSUsernameRotationBetweenChecks(t *testing.T) {
 }
 
 func TestScrapeTLSUnusedProfilesAreRefreshed(t *testing.T) {
-	const name = "unused-exporter"
-	profile, _ := scrapeTLSFixture(t)
-	username, err := os.ReadFile(profile.UsernameFile)
-	require.NoError(t, err)
-	require.NoError(t, os.Remove(profile.UsernameFile))
+	synctest.Test(t, func(t *testing.T) {
+		const name = "unused-exporter"
+		const refreshInterval = time.Minute
+		profile, _ := scrapeTLSFixture(t)
+		username, err := os.ReadFile(profile.UsernameFile)
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(profile.UsernameFile))
 
-	// No target selects the profile, so only the periodic refresh can update its gauge.
-	c, err := NewMetricsClient(ClientOpts{
-		ScrapeTLSProfiles:        map[string]scrapetls.Profile{name: profile},
-		ScrapeTLSRefreshInterval: 10 * time.Millisecond,
+		// No target selects the profile, so only the periodic refresh can update its gauge.
+		clk := clocktesting.NewFakeClock(time.Now())
+		c, err := newMetricsClient(ClientOpts{
+			ScrapeTLSProfiles:        map[string]scrapetls.Profile{name: profile},
+			ScrapeTLSRefreshInterval: refreshInterval,
+		}, clk)
+		require.NoError(t, err)
+		defer c.Close()
+		require.Empty(t, scrapeTLSInfoUsernames(t, name))
+
+		require.NoError(t, os.WriteFile(profile.UsernameFile, username, 0600))
+		clk.Step(refreshInterval)
+		synctest.Wait()
+		require.Equal(t, []string{"synthetic-user"}, scrapeTLSInfoUsernames(t, name), "a file that appears later is not advertised")
+
+		require.NoError(t, os.WriteFile(profile.UsernameFile, []byte("synthetic-user-g2"), 0600))
+		clk.Step(refreshInterval)
+		synctest.Wait()
+		require.Equal(t, []string{"synthetic-user-g2"}, scrapeTLSInfoUsernames(t, name), "a rotated username is not advertised")
+
+		require.NoError(t, os.Remove(profile.PasswordFile))
+		clk.Step(refreshInterval)
+		synctest.Wait()
+		require.Empty(t, scrapeTLSInfoUsernames(t, name), "an invalid profile is still advertised")
+
+		// The refresh stops when the client closes.
+		require.NoError(t, c.Close())
+		require.NoError(t, os.WriteFile(profile.PasswordFile, []byte("synthetic-password"), 0600))
+		clk.Step(refreshInterval)
+		synctest.Wait()
+		require.Empty(t, scrapeTLSInfoUsernames(t, name))
 	})
-	require.NoError(t, err)
-	defer c.Close()
-	require.Empty(t, scrapeTLSInfoUsernames(t, name))
-
-	require.NoError(t, os.WriteFile(profile.UsernameFile, username, 0600))
-	require.Eventually(t, func() bool {
-		return slices.Equal([]string{"synthetic-user"}, scrapeTLSInfoUsernames(t, name))
-	}, 5*time.Second, 5*time.Millisecond, "a file that appears later is not advertised")
-
-	require.NoError(t, os.WriteFile(profile.UsernameFile, []byte("synthetic-user-g2"), 0600))
-	require.Eventually(t, func() bool {
-		return slices.Equal([]string{"synthetic-user-g2"}, scrapeTLSInfoUsernames(t, name))
-	}, 5*time.Second, 5*time.Millisecond, "a rotated username is not advertised")
-
-	require.NoError(t, os.Remove(profile.PasswordFile))
-	require.Eventually(t, func() bool {
-		return len(scrapeTLSInfoUsernames(t, name)) == 0
-	}, 5*time.Second, 5*time.Millisecond, "an invalid profile is still advertised")
-
-	// The refresh stops when the client closes.
-	require.NoError(t, c.Close())
-	require.NoError(t, os.WriteFile(profile.PasswordFile, []byte("synthetic-password"), 0600))
-	time.Sleep(50 * time.Millisecond)
-	require.Empty(t, scrapeTLSInfoUsernames(t, name))
 }
