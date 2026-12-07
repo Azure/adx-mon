@@ -558,6 +558,7 @@ func NewService(opts *ServiceOpts) (*Service, error) {
 		storageBackend: backend,
 		health:         health,
 		metricsSvc: metricsHandler.NewService(metricsHandler.ServiceOpts{
+			Region:           opts.Region,
 			PeerHealthReport: health,
 		}),
 		store:        store,
