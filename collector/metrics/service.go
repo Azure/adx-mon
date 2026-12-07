@@ -17,19 +17,23 @@ type Service interface {
 }
 
 type ServiceOpts struct {
+	Region           string
 	PeerHealthReport adxmetrics.HealthReporter
 }
 
-// service manages the periodic Status log emission for the collector.
+// service reports collector health and emits periodic Status logs.
 type service struct {
 	closeFn context.CancelFunc
 
-	health adxmetrics.HealthReporter
+	health                 adxmetrics.HealthReporter
+	region                 string
+	lastHealthStatusReason string
 }
 
 func NewService(opts ServiceOpts) Service {
 	return &service{
 		health: opts.PeerHealthReport,
+		region: opts.Region,
 	}
 }
 
@@ -54,6 +58,10 @@ func (s *service) collect(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			isHealthy := s.health.IsHealthy()
+			unhealthyReason := s.health.UnhealthyReason()
+			s.recordHealthStatus(isHealthy, unhealthyReason)
+
 			mets, err := prometheus.DefaultGatherer.Gather()
 			if err != nil {
 				logger.Errorf("Failed to gather metrics: %s", err)
@@ -92,11 +100,11 @@ func (s *service) collect(ctx context.Context) {
 				"UploadQueueSize=%d SegmentsTotal=%d SegmentsSize=%d UnhealthyReason=%s "+
 				"ActiveConnections=%d DroppedConnections=%d MaxSegmentAgeSeconds=%0.2f",
 				(currentTotal-lastCount)/60, uint64(currentTotal),
-				s.health.IsHealthy(),
+				isHealthy,
 				s.health.UploadQueueSize(),
 				s.health.SegmentsTotal(),
 				s.health.SegmentsSize(),
-				s.health.UnhealthyReason(),
+				unhealthyReason,
 				int(activeConns),
 				int(droppedConns),
 				s.health.MaxSegmentAge().Seconds())
@@ -104,4 +112,21 @@ func (s *service) collect(ctx context.Context) {
 			lastCount = currentTotal
 		}
 	}
+}
+
+func (s *service) recordHealthStatus(isHealthy bool, unhealthyReason string) {
+	reason := unhealthyReason
+	if reason == "" {
+		reason = "None"
+	}
+	if s.lastHealthStatusReason != "" && s.lastHealthStatusReason != reason {
+		adxmetrics.CollectorHealthStatus.DeleteLabelValues(s.region, s.lastHealthStatusReason)
+	}
+
+	value := 0.0
+	if isHealthy {
+		value = 1
+	}
+	adxmetrics.CollectorHealthStatus.WithLabelValues(s.region, reason).Set(value)
+	s.lastHealthStatusReason = reason
 }

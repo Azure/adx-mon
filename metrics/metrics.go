@@ -270,6 +270,13 @@ var (
 		Help:      "Gauge indicating if Collector is healthy or not",
 	}, []string{"region"})
 
+	CollectorHealthStatus = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Subsystem: "collector",
+		Name:      "health_status",
+		Help:      "Gauge indicating current Collector health status by unhealthy reason. Value is 1 when healthy and 0 when unhealthy.",
+	}, []string{"region", "unhealthy_reason"})
+
 	LogsProxyReceived = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Subsystem: "collector",
