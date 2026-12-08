@@ -48,7 +48,7 @@ func TestRotationIndexesSegmentWhenCloseFails(t *testing.T) {
 
 	failing := &failingSegment{path: "DB_A_s_1.wal", size: 4096}
 	w.segment = failing
-	w.segmentCreatedAt = time.Now().Add(-time.Hour).Unix()
+	expireSegment(w)
 
 	w.rotateSegmentIfNecessary()
 
@@ -65,7 +65,7 @@ func TestRotationSkipsEmptySegmentWhenCloseFails(t *testing.T) {
 	require.NoError(t, err)
 
 	w.segment = &failingSegment{path: "DB_A_s_1.wal", size: 8}
-	w.segmentCreatedAt = time.Now().Add(-time.Hour).Unix()
+	expireSegment(w)
 
 	w.rotateSegmentIfNecessary()
 
