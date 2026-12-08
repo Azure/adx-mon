@@ -4,6 +4,7 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,7 +57,7 @@ func TestRepository_SweepDoesNotBlockNewWALs(t *testing.T) {
 	}
 }
 
-// WALs whose segments were created together rotate at different times, and never later than their max age.
+// WALs whose segments became active together have deadlines spread within their max age.
 func TestWAL_RotationDeadlinesAreSpread(t *testing.T) {
 	const maxAge = time.Minute
 	scheduler := newRotationScheduler(0, nil)
@@ -64,14 +65,15 @@ func TestWAL_RotationDeadlinesAreSpread(t *testing.T) {
 	for range 50 {
 		w := newTestWAL(t, WALOpts{SegmentMaxAge: maxAge, scheduler: scheduler})
 		require.NoError(t, w.Write(context.Background(), []byte("data")))
-		deadlines = append(deadlines, w.rotationDeadline.Sub(w.Segment().CreatedAt()))
+		activatedAt := monoTime(atomic.LoadInt64(&w.segmentCreatedAt))
+		deadlines = append(deadlines, w.rotationDeadline.Sub(activatedAt))
 	}
 
 	earliest, latest := deadlines[0], deadlines[0]
 	for _, d := range deadlines {
 		earliest, latest = min(earliest, d), max(latest, d)
 	}
-	t.Logf("rotation deadlines of 50 segments created together span %s to %s after creation", earliest, latest)
+	t.Logf("rotation deadlines of 50 segments span %s to %s after activation", earliest, latest)
 	require.LessOrEqual(t, latest, maxAge)
 	require.GreaterOrEqual(t, latest-earliest, maxAge/20)
 }

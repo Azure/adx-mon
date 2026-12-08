@@ -348,7 +348,7 @@ func TestWAL_SubSecondMaxAge(t *testing.T) {
 	w := newTestWAL(t, WALOpts{SegmentMaxAge: maxAge})
 	require.NoError(t, w.Write(context.Background(), []byte("foo")))
 	path := w.Path()
-	createdAt := w.Segment().CreatedAt()
+	createdAt := monoTime(atomic.LoadInt64(&w.segmentCreatedAt))
 
 	// The scheduler rotates the segment at its deadline rather than at the periodic sweep.
 	require.Eventually(t, func() bool {
@@ -405,7 +405,7 @@ func TestWAL_UsesSharedScheduler(t *testing.T) {
 	// The deadline is jittered up to a tenth of the max age earlier.
 	deadline, ok := sched.next()
 	require.True(t, ok)
-	createdAt := time.Unix(0, atomic.LoadInt64(&w.segmentCreatedAt))
+	createdAt := monoTime(atomic.LoadInt64(&w.segmentCreatedAt))
 	require.False(t, deadline.After(createdAt.Add(time.Hour)))
 	require.False(t, deadline.Before(createdAt.Add(time.Hour-time.Hour/rotationJitterFraction)))
 
@@ -472,7 +472,7 @@ func TestWAL_CloseStopsOwnedSchedulerFirst(t *testing.T) {
 
 // expireSegment makes the current segment old enough to require rotation.
 func expireSegment(w *WAL) {
-	atomic.StoreInt64(&w.segmentCreatedAt, time.Now().Add(-2*w.opts.SegmentMaxAge).UnixNano())
+	atomic.StoreInt64(&w.segmentCreatedAt, monoNow()-int64(2*w.opts.SegmentMaxAge))
 }
 
 func walFiles(t *testing.T, dir string) []string {
