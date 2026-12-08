@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"errors"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -148,7 +149,7 @@ func (w *MetricsCSVWriter) MarshalCSV(req *prompb.WriteRequest, ts *prompb.TimeS
 		line = append(line, ',')
 
 		// Values
-		line = strconv.AppendFloat(line, v.Value, 'f', 9, 64)
+		line = appendMetricValue(line, v.Value)
 
 		if len(w.columns) > 0 {
 			var j int
@@ -217,4 +218,15 @@ func (w *MetricsCSVWriter) InitColumns(columns []string) {
 
 func (w *MetricsCSVWriter) SchemaHash() uint64 {
 	return w.schemaHash
+}
+
+// appendMetricValue appends the shortest representation that round-trips v.
+// Very small and very large magnitudes use exponent notation so values such as
+// bit error rates are not rounded away and huge values stay compact.
+func appendMetricValue(dst []byte, v float64) []byte {
+	format := byte('f')
+	if abs := math.Abs(v); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	return strconv.AppendFloat(dst, v, format, -1, 64)
 }
