@@ -3,7 +3,10 @@ package transform
 import (
 	"bytes"
 	"encoding/csv"
+	"math"
 	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Azure/adx-mon/pkg/prompb"
@@ -53,9 +56,9 @@ func TestMetricsCSVWriter_MarshalCSV(t *testing.T) {
 	err := w.MarshalCSV(&prompb.WriteRequest{}, ts)
 	require.NoError(t, err)
 	require.Equal(t, `Timestamp:datetime,SeriesId:long,Labels:dynamic,Value:real
-2022-11-22T10:22:04.001Z,-9070404444212865161,"{""measurement"":""used_cpu_user_children"",""hostname"":""host_1"",""region"":""eastus""}",0.000000000
-2022-11-22T10:22:05.002Z,-9070404444212865161,"{""measurement"":""used_cpu_user_children"",""hostname"":""host_1"",""region"":""eastus""}",1.000000000
-2022-11-22T10:22:06.003Z,-9070404444212865161,"{""measurement"":""used_cpu_user_children"",""hostname"":""host_1"",""region"":""eastus""}",2.000000000
+2022-11-22T10:22:04.001Z,-9070404444212865161,"{""measurement"":""used_cpu_user_children"",""hostname"":""host_1"",""region"":""eastus""}",0
+2022-11-22T10:22:05.002Z,-9070404444212865161,"{""measurement"":""used_cpu_user_children"",""hostname"":""host_1"",""region"":""eastus""}",1
+2022-11-22T10:22:06.003Z,-9070404444212865161,"{""measurement"":""used_cpu_user_children"",""hostname"":""host_1"",""region"":""eastus""}",2
 `, string(w.Bytes()))
 
 }
@@ -132,7 +135,7 @@ func TestMetricsCSVWriter_MarshalCSVWithCommonLabelsAppliesFilterAndLiftsKeptCom
 	require.NoError(t, NewMetricsCSVWriter(&actual, lifted).MarshalCSV(request, series))
 
 	require.Equal(t, expected.String(), actual.String())
-	require.Contains(t, actual.String(), ",1.000000000,prod,eastus\n", "kept common label should populate its lifted column")
+	require.Contains(t, actual.String(), ",1,prod,eastus\n", "kept common label should populate its lifted column")
 }
 
 func BenchmarkMetricsCSVWriter_MarshalCSV(b *testing.B) {
@@ -235,7 +238,7 @@ func TestMetricsCSVWriter_MarshalCSV_LiftLabel(t *testing.T) {
 	err := w.MarshalCSV(&prompb.WriteRequest{}, ts)
 	require.NoError(t, err)
 	require.Equal(t, `Timestamp:datetime,SeriesId:long,Labels:dynamic,Value:real,Zip:string,Zap:string,Region:string,Hostname:string,Bar:string
-2022-11-22T10:22:04.001Z,1265838189064375029,"{""measurement"":""used_cpu_user_children""}",0.000000000,,host_1,eastus,,
+2022-11-22T10:22:04.001Z,1265838189064375029,"{""measurement"":""used_cpu_user_children""}",0,,host_1,eastus,,
 `, b.String())
 }
 
@@ -265,4 +268,48 @@ func TestMetricsCSVWriter_MarshalCSV_LiftLabelQuotesSpecialCharacters(t *testing
 	require.Len(t, records, 2)
 	require.Equal(t, []string{"Hostname:string", "Region:string"}, records[0][4:])
 	require.Equal(t, []string{`host,"1"`, "east\nus"}, records[1][4:])
+}
+
+func TestMetricsCSVWriter_MarshalCSVValuePrecision(t *testing.T) {
+	values := []struct {
+		in   float64
+		want string
+	}{
+		{0, "0"},
+		{2, "2"},
+		{-3.25, "-3.25"},
+		{1234567, "1234567"},
+		{1e-6, "0.000001"},
+		{1e-9, "1e-09"},
+		{3e-11, "3e-11"},
+		{2.0000000000000001e-10, "2e-10"},
+		{1.5e-254, "1.5e-254"},
+		{-7e-12, "-7e-12"},
+		{1e21, "1e+21"},
+		{math.NaN(), "NaN"},
+		{math.Inf(1), "+Inf"},
+		{math.Inf(-1), "-Inf"},
+	}
+
+	for _, tc := range values {
+		ts := &prompb.TimeSeries{
+			Labels:  []*prompb.Label{{Name: []byte("__name__"), Value: []byte("ber")}},
+			Samples: []*prompb.Sample{{Timestamp: 1669112524001, Value: tc.in}},
+		}
+
+		var b bytes.Buffer
+		w := NewMetricsCSVWriter(&b, nil)
+		require.NoError(t, w.MarshalCSV(&prompb.WriteRequest{}, ts))
+
+		lines := strings.Split(strings.TrimSuffix(string(w.Bytes()), "\n"), "\n")
+		fields := strings.Split(lines[len(lines)-1], ",")
+		got := fields[len(fields)-1]
+		require.Equal(t, tc.want, got)
+
+		if !math.IsNaN(tc.in) {
+			parsed, err := strconv.ParseFloat(got, 64)
+			require.NoError(t, err)
+			require.Equal(t, tc.in, parsed)
+		}
+	}
 }

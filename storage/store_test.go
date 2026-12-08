@@ -267,7 +267,7 @@ func TestStore_WriteTimeSeries(t *testing.T) {
 			data, err := io.ReadAll(r)
 			require.NoError(t, err)
 
-			expected := "Timestamp:datetime,SeriesId:long,Labels:dynamic,Value:real\n1970-01-01T00:00:00Z,-4995763953228126371,\"{}\",0.000000000\n"
+			expected := "Timestamp:datetime,SeriesId:long,Labels:dynamic,Value:real\n1970-01-01T00:00:00Z,-4995763953228126371,\"{}\",0\n"
 			require.Equal(t, expected, string(data))
 		})
 	}
