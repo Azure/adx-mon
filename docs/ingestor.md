@@ -270,3 +270,39 @@ The Ingestor uses a Write-Ahead Log (WAL) for durable, append-only buffering of 
 For advanced troubleshooting, integrations, or recovery, see the [WAL format section](concepts.md#wal-segment-file-format) and the implementation in `pkg/wal/segment.go`.
 
 [1] https://docs.microsoft.com/en-us/azure/data-explorer/ingest-best-practices
+
+## Graceful shutdown during rolling updates
+
+Set `--shutdown-drain-delay` to allow time for readiness and routing changes
+to propagate during a rolling update. The delay defaults to zero.
+
+1. On SIGTERM or SIGINT, `/readyz` starts returning HTTP 503. During the
+   configured delay, the listener stays open and can still accept new transfers
+   that reach the pod while Service routing updates. Completed transfer responses send
+   `Connection: close` over HTTP/1.x so collectors open a fresh connection for
+   the next transfer. Idle connections remain open during this delay.
+2. After the routing delay, the ingestor starts shutting down the transfer
+   HTTP server. The server closes its listener and idle connections and
+   waits up to 30 seconds for in-flight transfers.
+3. The ingestor disables writes and signals background tasks to stop. It
+   waits up to 30 seconds for the metrics HTTP server to shut down, then
+   closes the ingestor service and drains pending WAL segments.
+
+The 30-second shutdown window matches the collector's overall HTTP timeout
+for a WAL transfer attempt. The collector's five-second wait for response
+headers after sending the request body falls within that overall timeout.
+If the collector's overall timeout increases, keep the ingestor's shutdown
+window at least as long so a rolling update gives in-flight transfers their
+full client-side budget. See the [WAL transfer client](https://github.com/Azure/adx-mon/blob/main/ingestor/cluster/replicator.go).
+
+Use `/readyz` for the readiness probe and size the delay for the probe and load
+balancer in your deployment. Include the delay, up to 30 seconds each for
+transfer and metrics HTTP shutdown, and the time needed to flush or transfer
+pending WAL segments in the pod's
+`terminationGracePeriodSeconds`. Configure rollout concurrency through the
+workload's update strategy.
+
+Validate the delay with a same-image rolling restart under WAL transfer traffic
+through the endpoint collectors use. Exercise fresh and reused connections and
+record per-attempt EOFs, resets, and timeouts before retries can mask them.
+Correlate failures with pod readiness, EndpointSlice changes, and shutdown logs.
