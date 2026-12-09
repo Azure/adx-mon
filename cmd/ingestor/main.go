@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -72,6 +73,7 @@ func newApp() *cli.App {
 			&cli.BoolFlag{Name: "disable-peer-transfer", Usage: "Disable segment transfers to peers"},
 			&cli.IntFlag{Name: "uploads", Usage: "Number of concurrent uploads", Value: adx.ConcurrentUploads},
 			&cli.UintFlag{Name: "max-connections", Usage: "Max number of concurrent connections allowed; connections beyond it are closed.  Each can hold up to 64 KB of request headers before its request is admitted.  0 for no limit", Value: 5000},
+			&cli.DurationFlag{Name: "shutdown-drain-delay", Usage: "Time to keep serving transfers after failing readiness on SIGINT or SIGTERM, to allow routing changes to propagate. 0 disables the delay"},
 			&cli.Int64Flag{Name: "max-segment-size", Usage: "Maximum segment size in bytes", Value: 1024 * 1024 * 1024},
 			&cli.Int64Flag{Name: "max-transfer-size", Usage: "Maximum segment size in bytes allowed for segment transfers", Value: 100 * 1024 * 1024},
 			&cli.Int64Flag{Name: "max-disk-usage", Usage: "Maximum disk space usage allowed before signaling back-pressure", Value: 10 * 1024 * 1024 * 1024},
@@ -166,6 +168,10 @@ func realMain(ctx *cli.Context) error {
 	maxBatchSegments := ctx.Int("max-batch-segments")
 	partitionSize := ctx.Int("partition-size")
 	maxConns = int(ctx.Uint("max-connections"))
+	drainDelay := ctx.Duration("shutdown-drain-delay")
+	if drainDelay < 0 {
+		return fmt.Errorf("shutdown-drain-delay must be non-negative")
+	}
 	cacert = ctx.String("ca-cert")
 	key = ctx.String("key")
 	insecureSkipVerify = ctx.Bool("insecure-skip-verify")
@@ -396,9 +402,9 @@ func realMain(ctx *cli.Context) error {
 	defer l.Close()
 
 	logger.Infof("Listening at %s", ":9090")
-	mux := http.NewServeMux()
-	mux.HandleFunc("/transfer", svc.HandleTransfer)
-	mux.HandleFunc("/readyz", svc.HandleReady)
+	transferServer := newIngestorTransferServer(svc.HandleReady, svc.HandleTransfer, drainDelay)
+	srv := transferServer.server
+	srv.ErrorLog = newLogger()
 
 	logger.Infof("Metrics Listening at %s", ":9091")
 	metricsMux := http.NewServeMux()
@@ -409,9 +415,6 @@ func realMain(ctx *cli.Context) error {
 	metricsMux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	metricsMux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	metricsMux.HandleFunc("/debug/store", svc.HandleDebugStore)
-
-	srv := newTransferServer(mux)
-	srv.ErrorLog = newLogger()
 
 	go func() {
 		// Under high connection load and when the server is doing a lot of IO, this
@@ -455,10 +458,10 @@ func realMain(ctx *cli.Context) error {
 		// Bound each HTTP shutdown so a stuck connection cannot hang past the pod's grace period.
 		const shutdownTimeout = 30 * time.Second
 
-		// Stop receiving new samples
-		srvCtx, srvCancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer srvCancel()
-		if err := srv.Shutdown(srvCtx); err != nil {
+		if drainDelay > 0 {
+			logger.Infof("Received signal %s, allowing %s for routing to update", sig, drainDelay)
+		}
+		if err := transferServer.shutdown(shutdownTimeout, time.Sleep); err != nil {
 			logger.Errorf("Failed to shutdown server: %s", err)
 		}
 
@@ -719,7 +722,78 @@ func makeClusterLabels(ctx *cli.Context) map[string]string {
 // in the query and a few short headers.
 const transferMaxHeaderBytes = 64 << 10
 
-// newTransferServer returns the server for the ingestor's transfer endpoint.
+type ingestorTransferServer struct {
+	server     *http.Server
+	draining   atomic.Bool
+	drainDelay time.Duration
+}
+
+func newIngestorTransferServer(ready, transfer http.HandlerFunc, drainDelay time.Duration) *ingestorTransferServer {
+	s := &ingestorTransferServer{drainDelay: drainDelay}
+	mux := http.NewServeMux()
+	if drainDelay > 0 {
+		transfer = retireTransferConnections(transfer, &s.draining)
+	}
+	mux.HandleFunc("/transfer", transfer)
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() {
+			http.Error(w, "ingestor is draining", http.StatusServiceUnavailable)
+			return
+		}
+		ready(w, r)
+	})
+	s.server = newTransferServer(mux)
+	return s
+}
+
+func (s *ingestorTransferServer) shutdown(timeout time.Duration, wait func(time.Duration)) error {
+	s.draining.Store(true)
+	if s.drainDelay > 0 {
+		// Keep accepting uploads while Kubernetes removes the pod from Service routing.
+		wait(s.drainDelay)
+		s.server.SetKeepAlivesEnabled(false)
+	}
+
+	// Start the HTTP shutdown budget after the routing delay. Shutdown closes
+	// the listener and idle connections, then waits for active transfers.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return s.server.Shutdown(ctx)
+}
+
+func retireTransferConnections(next http.HandlerFunc, draining *atomic.Bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		next(&transferResponseWriter{ResponseWriter: w, draining: draining}, r)
+	}
+}
+
+type transferResponseWriter struct {
+	http.ResponseWriter
+	draining   *atomic.Bool
+	wroteFinal bool
+}
+
+func (w *transferResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *transferResponseWriter) WriteHeader(status int) {
+	if status >= 200 && !w.wroteFinal {
+		w.wroteFinal = true
+		// Check at response time so transfers already in flight can signal
+		// retirement if they finish during the routing delay.
+		if w.draining.Load() {
+			w.Header().Set("Connection", "close")
+		}
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *transferResponseWriter) Write(body []byte) (int, error) {
+	if !w.wroteFinal {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(body)
+}
+
 func newTransferServer(handler http.Handler) *http.Server {
 	return &http.Server{
 		Handler:        handler,
