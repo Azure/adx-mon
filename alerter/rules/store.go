@@ -87,7 +87,10 @@ func toRule(r alertrulev1.AlertRule, region string) (*Rule, error) {
 	}
 
 	rule := &Rule{
-		Version:            fmt.Sprintf("%d", r.Generation),
+		// The UID makes a deleted and recreated rule a new version even when its generation repeats.
+		Version:            fmt.Sprintf("%s/%d", r.UID, r.Generation),
+		UID:                string(r.UID),
+		Generation:         r.Generation,
 		Database:           r.Spec.Database,
 		Namespace:          r.Namespace,
 		Name:               r.Name,
@@ -185,6 +188,11 @@ type Rule struct {
 	Query             string
 	AutoMitigateAfter time.Duration
 	Destination       string
+
+	// UID and Generation identify the AlertRule object and spec this rule was loaded from, so
+	// status written for an evaluation can be checked against the live object.
+	UID        string
+	Generation int64
 
 	// Criteria is a map of key-value pairs that are used to determine where an alert can execute.
 	Criteria map[string][]string
