@@ -1,7 +1,7 @@
-# buf.build/gen/go/opentelemetry/opentelemetry/bufbuild/connect-go v1.10.0-20261002203906-f3a7b1f1162b.2
+# buf.build/gen/go/opentelemetry/opentelemetry/bufbuild/connect-go v1.10.0-20261204210820-a6bc4f0ffb5b.2
 ## explicit; go 1.19
 buf.build/gen/go/opentelemetry/opentelemetry/bufbuild/connect-go/opentelemetry/proto/collector/metrics/v1/metricsv1connect
-# buf.build/gen/go/opentelemetry/opentelemetry/protocolbuffers/go v1.36.12-20261002203906-f3a7b1f1162b.2
+# buf.build/gen/go/opentelemetry/opentelemetry/protocolbuffers/go v1.36.12-20261204210820-a6bc4f0ffb5b.2
 ## explicit; go 1.23
 buf.build/gen/go/opentelemetry/opentelemetry/protocolbuffers/go/opentelemetry/proto/collector/logs/v1
 buf.build/gen/go/opentelemetry/opentelemetry/protocolbuffers/go/opentelemetry/proto/collector/metrics/v1
