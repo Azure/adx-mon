@@ -696,12 +696,12 @@ type KeyValue_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
 	// The key name of the pair.
-	// key_strindex MUST NOT be set if key is used.
+	// key_strindex MUST be zero if key is non-empty.
 	Key string
 	// The value of the pair.
 	Value *AnyValue
 	// Reference to the string key in ProfilesDictionary.string_table.
-	// key MUST NOT be set if key_strindex is used.
+	// key MUST be empty if key_strindex is non-zero.
 	//
 	// Note: This is currently used exclusively in the Profiling signal.
 	// Implementers of OTLP receivers for signals other than Profiling should

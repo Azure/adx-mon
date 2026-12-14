@@ -3,8 +3,8 @@ module github.com/Azure/adx-mon
 go 1.27.0
 
 require (
-	buf.build/gen/go/opentelemetry/opentelemetry/bufbuild/connect-go v1.10.0-20261002203906-f3a7b1f1162b.2
-	buf.build/gen/go/opentelemetry/opentelemetry/protocolbuffers/go v1.36.12-20261002203906-f3a7b1f1162b.2
+	buf.build/gen/go/opentelemetry/opentelemetry/bufbuild/connect-go v1.10.0-20261204210820-a6bc4f0ffb5b.2
+	buf.build/gen/go/opentelemetry/opentelemetry/protocolbuffers/go v1.36.12-20261204210820-a6bc4f0ffb5b.2
 	github.com/Azure/azure-kusto-go/azkustodata v1.2.4
 	github.com/Azure/azure-kusto-go/azkustoingest v1.2.0
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0
