@@ -11,7 +11,7 @@ This page summarizes all Custom Resource Definitions (CRDs) managed by adx-mon, 
 | SummaryRule   | Automates periodic KQL aggregations with async operation tracking, time window management, cluster label substitutions, criteria-based execution, and historical backfill | database, name, body, table, interval, criteria, backfill | [Summary Rules](designs/summary-rules.md#crd) |
 | MetricsExporter | Executes KQL queries and exports results as metrics to OTLP endpoints | database, body, interval, transform, criteria | [Kusto-to-Metrics](designs/kusto-to-metrics.md) |
 | Function      | Defines KQL functions/views for ADX          | name, body, database, table, isView, parameters | [Schema ETL](designs/schema-etl.md#crd) |
-| ManagementCommand | Declarative cluster management commands  | command, args, target, schedule | [Management Commands](designs/management-commands.md#crd) |
+| ManagementCommand | Declarative cluster management commands  | scope, cluster, database, body | [Management Commands](designs/management-commands.md#crd) |
 
 ---
 
@@ -478,6 +478,7 @@ metadata:
   name: request-classification
 spec:
   scope: Cluster
+  cluster: https://example.eastus.kusto.windows.net
   body: |
     .alter cluster policy request_classification '{"IsEnabled":true}' <|
         iff(request_properties.current_application == "Kusto.Explorer", "Ad-hoc", "default")
@@ -496,6 +497,7 @@ spec:
 
 **Key Fields:**
 - `database`: Target database name. When non-empty, takes precedence over `scope` for backwards compatibility.
+- `cluster`: Optional ADX endpoint URI. A non-empty value requires explicit `scope: Cluster` and an empty `database`. Only clients for the matching endpoint are eligible.
 - `scope`: Execution scope for the command:
   - `Database`: Command targets the database specified in the `database` field (requires `database` to be set).
   - `AllDatabases`: Command is applied to each database that the ingestor serves. This is useful for commands like table creation that need to run on every database.
@@ -503,7 +505,7 @@ spec:
 - `body`: The Kusto management command to execute.
 - `criteriaExpression`: (Optional) CEL expression for criteria-based execution.
 
-**Scope Resolution:**
+**Scope Resolution (when `cluster` is omitted or empty):**
 1. If `database` field is non-empty, the command is database-scoped (regardless of `scope` value).
 2. If `database` is empty and `scope` is set, the command uses that scope.
 3. If both `database` and `scope` are empty, defaults to cluster-scoped (legacy behavior, deprecated).

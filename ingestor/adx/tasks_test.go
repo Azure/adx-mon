@@ -1367,6 +1367,60 @@ func TestManagementCommandTaskScope(t *testing.T) {
 		require.Contains(t, exec.stmts[0], ".execute cluster script")
 	})
 
+	t.Run("scope Cluster selects the configured endpoint", func(t *testing.T) {
+		handler := &mockCRDHandler{
+			listResponse: &v1.ManagementCommandList{Items: []v1.ManagementCommand{{
+				Spec: v1.ManagementCommandSpec{
+					Body:    `.alter cluster policy request_classification '{"IsEnabled":true}'`,
+					Scope:   v1.ScopeCluster,
+					Cluster: "https://target.kusto.windows.net/",
+				},
+			}}},
+		}
+		other := &TestStatementExecutor{database: "Logs", endpoint: "https://other.kusto.windows.net"}
+		require.NoError(t, NewManagementCommandsTask(handler, other, nil).Run(ctx))
+		require.Empty(t, other.stmts)
+		require.Empty(t, handler.updatedObjects)
+
+		target := &TestStatementExecutor{database: "Logs", endpoint: "https://target.kusto.windows.net"}
+		require.NoError(t, NewManagementCommandsTask(handler, target, nil).Run(ctx))
+		require.Len(t, target.stmts, 1)
+		require.Contains(t, target.stmts[0], ".execute cluster script")
+	})
+
+	for _, tc := range []struct {
+		name     string
+		scope    v1.ManagementCommandScope
+		database string
+	}{
+		{name: "omitted scope"},
+		{name: "AllDatabases scope", scope: v1.ScopeAllDatabases},
+		{name: "Cluster scope with a database", scope: v1.ScopeCluster, database: "Logs"},
+	} {
+		t.Run("cluster selector rejects "+tc.name, func(t *testing.T) {
+			const endpoint = "https://target.kusto.windows.net"
+			handler := &mockCRDHandler{
+				listResponse: &v1.ManagementCommandList{Items: []v1.ManagementCommand{{
+					Spec: v1.ManagementCommandSpec{
+						Body:     ".clear database cache query_results",
+						Scope:    tc.scope,
+						Database: tc.database,
+						Cluster:  endpoint,
+					},
+				}}},
+			}
+			exec := &TestStatementExecutor{database: "Logs", endpoint: endpoint}
+			require.NoError(t, NewManagementCommandsTask(handler, exec, nil).Run(ctx))
+			require.Empty(t, exec.stmts)
+			require.Len(t, handler.updatedObjects, 1)
+			cmd := handler.updatedObjects[0].(*v1.ManagementCommand)
+			condition := apimeta.FindStatusCondition(cmd.Status.Conditions, adxmonv1.ManagementCommandConditionOwner)
+			require.NotNil(t, condition)
+			require.Equal(t, metav1.ConditionFalse, condition.Status)
+			require.Contains(t, condition.Message, "cluster requires scope Cluster and an empty database")
+		})
+	}
+
 	t.Run("scope Database without database field errors", func(t *testing.T) {
 		handler := &mockCRDHandler{
 			listResponse: &v1.ManagementCommandList{Items: []v1.ManagementCommand{

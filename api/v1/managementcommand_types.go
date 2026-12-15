@@ -22,6 +22,7 @@ const (
 )
 
 // ManagementCommandSpec defines the desired state of ManagementCommand
+// +kubebuilder:validation:XValidation:rule="!has(self.cluster) || size(self.cluster) == 0 || (has(self.scope) && self.scope == 'Cluster' && (!has(self.database) || size(self.database) == 0))",message="cluster requires scope Cluster and an empty database"
 type ManagementCommandSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -40,6 +41,11 @@ type ManagementCommandSpec struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Enum=Database;AllDatabases;Cluster
 	Scope ManagementCommandScope `json:"scope,omitempty"`
+
+	// Cluster is the optional ADX endpoint URI for a cluster-scoped command.
+	// When set, Scope must be Cluster and Database must be empty.
+	// +kubebuilder:validation:Optional
+	Cluster string `json:"cluster,omitempty"`
 
 	// Body is the management command to execute
 	Body string `json:"body"`

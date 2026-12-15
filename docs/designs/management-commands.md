@@ -28,6 +28,7 @@ metadata:
   name: some-request-classification
 spec:
   scope: Cluster
+  cluster: https://example.eastus.kusto.windows.net
   body: |
     .alter cluster policy request_classification '{"IsEnabled":true}' <|
         case(current_principal_is_member_of('aadgroup=somesecuritygroup@contoso.com'), "First workload group",
@@ -72,9 +73,15 @@ The `scope` field explicitly defines the execution scope of the management comma
 | `AllDatabases` | Command is executed against each database that the ingestor serves. Useful for table creation, policy application, etc. |
 | `Cluster` | Command is cluster-scoped (e.g., cluster policies, workload groups). |
 
+### Targeting an ADX cluster
+
+Set `cluster` to the configured ADX endpoint URI, as in the cluster-scoped example above. A non-empty endpoint requires explicit `scope: Cluster` and an empty `database`. The ingestor compares endpoint URIs case-insensitively and ignores trailing slashes. Clients on other endpoints skip the command without updating its status. If no client matches, the command stays pending.
+
+Upgrade the ManagementCommand CRD and all ingestors that can process the resource before applying a manifest with `cluster`. Older ingestors ignore the field and can submit the cluster script to other configured endpoints.
+
 ### Backwards Compatibility
 
-For backwards compatibility:
+When `cluster` is omitted or empty:
 - If `database` is non-empty, it takes precedence over `scope` (command is database-scoped).
 - If both `database` and `scope` are empty, the command defaults to cluster-scoped (deprecated behavior).
 
