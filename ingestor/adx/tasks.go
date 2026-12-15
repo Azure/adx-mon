@@ -477,6 +477,11 @@ func (t *ManagementCommandTask) Run(ctx context.Context) error {
 			continue
 		}
 
+		if target := command.Spec.Cluster; target != "" &&
+			!strings.EqualFold(strings.TrimRight(target, "/"), strings.TrimRight(t.kustoCli.Endpoint(), "/")) {
+			continue
+		}
+
 		if expr := command.Spec.CriteriaExpression; expr != "" {
 			ok, err := celutil.EvaluateCriteriaExpression(t.ClusterLabels, expr)
 			if err != nil {
@@ -526,6 +531,10 @@ func (t *ManagementCommandTask) Run(ctx context.Context) error {
 func (t *ManagementCommandTask) resolveCommandScope(cmd *v1.ManagementCommand) (v1.ManagementCommandScope, string, error) {
 	db := cmd.Spec.Database
 	scope := cmd.Spec.Scope
+
+	if cmd.Spec.Cluster != "" && (scope != v1.ScopeCluster || db != "") {
+		return "", "", fmt.Errorf("cluster requires scope Cluster and an empty database")
+	}
 
 	// Database field takes precedence for backwards compatibility
 	if db != "" {
