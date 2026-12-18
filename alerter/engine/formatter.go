@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"html"
+	"net/url"
 	"strings"
 )
 
@@ -30,7 +31,7 @@ func KustoDeepLink(q string) (string, error) {
 
 // KustoQueryLinks returns a string containing HTML links to the Kusto query in both the web and desktop UI.
 func KustoQueryLinks(preText, query, endpoint, database string) (string, error) {
-	url, err := KustoDeepLink(query)
+	encodedQuery, err := KustoDeepLink(query)
 	if err != nil {
 		return "", fmt.Errorf("failed to create kusto deep link: %w", err)
 	}
@@ -41,14 +42,26 @@ func KustoQueryLinks(preText, query, endpoint, database string) (string, error) 
 
 	// Setup the Kusto query deep links
 	link := "Execute in "
-	link += fmt.Sprintf(`<a href="%s%s?query=%s">[Web]</a> `, endpoint, database, url)
-	link += fmt.Sprintf(`<a href="%s%s?query=%s&web=0">[Desktop]</a> `, endpoint, database, url)
-	link += fmt.Sprintf(`<a href="%s%s?query=%s&saw=1">[Desktop (SAW)]</a>`, endpoint, database, url)
+	link += fmt.Sprintf(`<a href="%s">[Web]</a> `, html.EscapeString(kustoWebQueryURL(endpoint, database, encodedQuery)))
+	link += fmt.Sprintf(`<a href="%s%s?query=%s&web=0">[Desktop]</a> `, endpoint, database, encodedQuery)
+	link += fmt.Sprintf(`<a href="%s%s?query=%s&saw=1">[Desktop (SAW)]</a>`, endpoint, database, encodedQuery)
 
 	escapedQuery := html.EscapeString(query) // Escape html within the kusto query since we are rendering it within html tags
 	summary := fmt.Sprintf("%s<br/><br/>%s<br/><details><summary>Click here to show query</summary><pre>%s</pre></details>", preText, link, escapedQuery)
 	summary = strings.TrimSpace(summary)
 	return summary, nil
+}
+
+func kustoWebQueryURL(endpoint, database, encodedQuery string) string {
+	queryParam := "?query=" + url.QueryEscape(encodedQuery)
+	if u, err := url.Parse(endpoint); err == nil && u.Scheme == "https" {
+		if cluster, ok := strings.CutSuffix(strings.ToLower(u.Hostname()), ".kusto.windows.net"); ok && cluster != "" {
+			return "https://dataexplorer.azure.com/clusters/" + url.PathEscape(cluster) +
+				"/databases/" + url.PathEscape(database) + queryParam
+		}
+	}
+
+	return endpoint + database + queryParam
 }
 
 func throttledNotificationSummary(throttled *ThrottledNotificationsError) string {
