@@ -19,6 +19,11 @@ const (
 	// ConditionBackfill reflects the current phase of a user-requested historical backfill.
 	// Status=True when completed, Unknown when running/pending, False when failed.
 	ConditionBackfill = "Backfill"
+	// ConditionNotificationDelivery reports how the notifications of an AlertRule's latest settled
+	// evaluation were delivered by the alerter that evaluated it. Status=True when every endpoint
+	// accepted them, False when an endpoint failed or throttled them, Unknown while a changed spec
+	// has no delivery result yet. Query execution stays in status.status and status.message.
+	ConditionNotificationDelivery = "NotificationDelivery"
 )
 
 // Standardized reasons for shared conditions (subset reused from verifier conditions file to avoid duplication).
@@ -27,6 +32,11 @@ const (
 	ReasonCriteriaNotMatched      = "CriteriaNotMatched"
 	ReasonCriteriaExpressionError = "CriteriaExpressionError"
 	ReasonCriteriaMatched         = "CriteriaMatched"
+
+	ReasonDeliveryHealthy   = "DeliveryHealthy"
+	ReasonDeliveryThrottled = "DeliveryThrottled"
+	ReasonDeliveryFailed    = "DeliveryFailed"
+	ReasonDeliveryPending   = "DeliveryPending"
 )
 
 // ConditionedObject defines interface for objects that can have conditions

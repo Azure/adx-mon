@@ -305,8 +305,8 @@ The **Alerter** component is responsible for evaluating alert rules (defined as 
 #### Key Features
 - **CRD-Driven:** Alerting rules are defined as `AlertRule` CRDs, specifying the KQL query, schedule, and notification destination.
 - **Kusto Query Execution:** Periodically executes KQL queries against ADX clusters, as configured in the rule.
-- **Notification Delivery:** Sends ADX-Mon alert notifications to a configurable HTTP endpoint (e.g., PagerDuty, custom webhooks) in a standard JSON format.
-- **Notification Throttling:** When notification limits are exceeded, ADX-Mon sends a summary with the severity and title of up to 100 suppressed alerts, an omitted-alert count when needed, and links and query text for the evaluated time window. Alerts already delivered are excluded from the table.
+- **Notification Delivery:** Sends ADX-Mon alert notifications to one or more HTTP endpoints (e.g., PagerDuty, custom webhooks) in a standard JSON format. Each endpoint has its own workers, queue and retries, so a slow or failing endpoint does not hold up the others.
+- **Notification Throttling:** When notification limits are exceeded, ADX-Mon sends a summary with the severity and title of up to 15 suppressed alerts, an omitted-alert count when needed, and links and query text for the evaluated time window. Alerts already delivered are excluded from the table.
 - **Correlation & Auto-Mitigation:** Supports correlation IDs to deduplicate alerts and auto-mitigate after a configurable duration.
 - **Tag-Based Routing:** Supports tag-based filtering to control which alerter instance processes which rules (e.g., by region, cloud, or custom tags).
 - **Conditional Execution (criteria / criteriaExpression):** AlertRule, SummaryRule and MetricsExporter share unified conditional logic. A legacy `criteria` map (OR semantics across entries) and an optional CEL `criteriaExpression` (evaluated against lower‑cased cluster label/tag variables such as `region`, `cloud`, `environment`, etc.) combine with AND semantics. If either is empty it is permissive. Evaluation errors skip execution.
@@ -314,8 +314,8 @@ The **Alerter** component is responsible for evaluating alert rules (defined as 
 
 #### Configuration & Usage
 - **Deployment:** The alerter is typically deployed as a Kubernetes Deployment or managed by the adx-mon Operator via the `Alerter` CRD.
-- **Configurable via CLI:** Supports configuration via command-line flags (see `cmd/alerter/main.go`), including Kusto endpoints, region, cloud, notification endpoint, concurrency, and tags.
-- **Notification Endpoint:** Set via the `notificationEndpoint` field in the `Alerter` CRD or `--alerter-address` CLI flag. This is the HTTP endpoint to which alert notifications are POSTed.
+- **Configurable via CLI:** Supports configuration via command-line flags (see `cmd/alerter/main.go`), including Kusto endpoints, region, cloud, notification endpoints, concurrency, and tags.
+- **Notification Endpoints:** Set via the `notificationEndpoints` list in the `Alerter` CRD, or by repeating the `--alerter-address` CLI flag. Every notification is POSTed to each endpoint. The single-URL `notificationEndpoint` field is deprecated: move its URL into a one-item `notificationEndpoints` list and remove `notificationEndpoint` (setting both is rejected).
 - **Kusto Endpoints:** Provided as a map of database name to endpoint (e.g., `--kusto-endpoint "DB=https://cluster.kusto.windows.net"`).
 - **Tags:** Key-value pairs (e.g., `--tag region=uksouth`) used to filter which rules this alerter instance will process.
 
@@ -327,14 +327,16 @@ metadata:
   name: prod-alerter
 spec:
   image: "ghcr.io/azure/adx-mon/alerter:v1.0.0"
-  notificationEndpoint: "http://alerter-endpoint"
+  notificationEndpoints:
+    - "http://alerter-endpoint"
+    - "http://backup-alerter-endpoint"
   adxClusterSelector:
     matchLabels:
       app: adx-mon
 ```
 
 #### Alert Notification Format
-Alert notifications are sent as JSON via HTTP POST to the configured endpoint. Example payload:
+Alert notifications are sent as JSON via HTTP POST to each configured endpoint. Example payload:
 ```json
 {
   "Destination": "MDM://Platform",
@@ -352,8 +354,29 @@ Alert notifications are sent as JSON via HTTP POST to the configured endpoint. E
 1. **Rule Discovery:** Loads `AlertRule` CRDs from the Kubernetes API or local files.
 2. **Query Execution:** On each interval, executes the KQL query defined in the rule against the specified ADX database.
 3. **Result Processing:** For each row returned, constructs an alert notification, including severity, title, summary, correlation ID, and custom fields.
-4. **Notification Delivery:** Sends the alert as a JSON payload to the configured notification endpoint.
-5. **Health Monitoring:** Exposes Prometheus metrics for query and notification health.
+4. **Notification Delivery:** Queues the alert for every configured endpoint. Each endpoint's workers POST it as JSON and count only `201 Created` as delivered.
+5. **Status Reporting:** Writes the query result and the delivery result to the `AlertRule` status (see below).
+6. **Health Monitoring:** Exposes Prometheus metrics for query and notification health.
+
+#### Notification Delivery and AlertRule Status
+Each endpoint queues up to 256 notifications. When its queue is full, the oldest queued notification is dropped (`overflow`); a POST already in flight is never cancelled. A notification whose JSON payload is over 200 KiB is dropped before it is queued (`oversized`). Network errors, timeouts and `5xx` answers are retried up to three times with backoff, within 5 minutes of queueing; any other final answer except `201` and `429` fails at once (redirects are followed).
+
+When an endpoint answers HTTP `429`, the alerter suppresses the rest of that evaluation's row notifications for that endpoint and sends it one `notification-failure/<namespace>/<name>` summary of them instead. The other endpoints are not affected.
+
+An `AlertRule` reports the query and the delivery separately:
+- `status.status` and `status.message` describe the query: `Success`, `Error`, or `Throttled` when the query returned more rows than the notification limit. A webhook's `429` does not change them.
+- The `NotificationDelivery` condition describes how the notifications of the rule's latest evaluation were delivered, across all endpoints:
+
+| Status | Reason | Meaning |
+|--------|--------|---------|
+| `False` | `DeliveryFailed` | An endpoint dropped a notification for good (`permanent_error`, `retries_exhausted`, `ttl_expired`, `overflow` or `oversized`), even if the other endpoints delivered it. |
+| `False` | `DeliveryThrottled` | No endpoint failed, but at least one answered HTTP `429`. |
+| `True` | `DeliveryHealthy` | Every endpoint accepted every notification. |
+| `Unknown` | `DeliveryPending` | The rule's spec changed after a failure, and no evaluation of the new spec has sent a notification yet. |
+
+The condition's message names only the endpoints that failed or answered `429`, by their addresses as configured, and is capped at 512 bytes. The `notification-failure` summary (after a `429` or a row cap) and the alert sent when a query fails count toward their evaluation like its other notifications. An evaluation that produces no notifications leaves the condition as it was, so a failure stays visible until a later notification is delivered. Within one alerter process, a late result never replaces a newer evaluation's. A result is not written when the rule's spec changed since the evaluation or the rule was deleted and recreated. An evaluation cut off by shutdown is not written unless an endpoint had already failed or answered `429`. On shutdown, after the notification drain, the alerter attempts the condition updates still outstanding within one shared 5-second budget, and the updates it could not start are counted in one warning. If writing the condition fails because the API server cannot be reached or answers with an error other than a conflict, the alerter logs it and does not retry, so the condition can stay stale until a later result for the rule is written; the metrics remain the authoritative record. A later delivery result for the rule is written as usual; when several settle while the writer is busy, only the newest is written.
+
+The condition holds the result of the alerter that evaluated the rule. When more than one alerter evaluates the same rule, for example because their tags all match its criteria, each one writes its own result to the same condition. So do the old and the new pod during a rolling update, while the old pod drains. The per-pod metrics `adxmon_alerter_rule_notification_failures_total` and `adxmon_alerter_notification_unhealthy` remain the authoritative signal for each alerter.
 
 #### Tag-Based Routing
 Alerter instances can be configured with tags (e.g., `region`, `cloud`). Only rules whose `criteria` match the instance's tags will be processed by that instance. This enables multi-region or multi-cloud deployments. `criteriaExpression` is parsed and executed using [CEL](https://cel.dev/), with the available variables being defined by tags passed into the executing service.
@@ -380,14 +403,15 @@ Behavior formula: `(criteria empty OR any match) AND (criteriaExpression empty O
 #### Example CLI Usage
 ```sh
 cd cmd/alerter
-# Run with required Kusto endpoint and kubeconfig
-./alerter --kusto-endpoint "DB=https://cluster.kusto.windows.net" --kubeconfig ~/.kube/config --region uksouth --cloud AzureCloud --tag environment=test --alerter-address http://alerter-endpoint
+# Run with required Kusto endpoint and kubeconfig; repeat --alerter-address to notify several endpoints
+./alerter --kusto-endpoint "DB=https://cluster.kusto.windows.net" --kubeconfig ~/.kube/config --region uksouth --cloud AzureCloud --tag environment=test --alerter-address http://alerter-endpoint --alerter-address http://backup-alerter-endpoint
 ```
 
 #### Health & Metrics
 - Exposes `/metrics` endpoint for Prometheus scraping.
 - Tracks health of query execution and notification delivery.
-- Provides metrics for alert delivery failures, unhealthy rules, and notification status.
+- Per endpoint, labelled by its address as configured: `adxmon_alerter_notifications_sent_total` by outcome, `adxmon_alerter_notifications_dropped_total` by reason, and `adxmon_alerter_endpoint_queue_depth`.
+- Per rule: `adxmon_alerter_rule_notification_failures_total` by endpoint and reason, and `adxmon_alerter_notification_unhealthy`.
 
 #### Development & Testing
 - Includes a `lint` mode to validate alert rules without sending notifications.
@@ -559,7 +583,8 @@ flowchart TD
     name: prod-alerter
   spec:
     image: "ghcr.io/azure/adx-mon/alerter:v1.0.0"
-    notificationEndpoint: "http://alerter-endpoint"
+    notificationEndpoints:
+      - "http://alerter-endpoint"
     adxClusterSelector:
       matchLabels:
         app: adx-mon

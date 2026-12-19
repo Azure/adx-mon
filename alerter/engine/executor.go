@@ -31,6 +31,26 @@ type AlertCli interface {
 	Create(ctx context.Context, endpoint string, alert alert.Alert) error
 }
 
+type EvaluationAlertCli interface {
+	AlertCli
+	BeginEvaluation(meta alert.EvalMeta) uint64
+	EnqueueEvaluation(ctx context.Context, evalID uint64, a alert.Alert) error
+	EnqueueNotice(ctx context.Context, evalID uint64, a alert.Alert) error
+	SealEvaluation(evalID uint64, forceThrottled bool, extraSuppressed []alert.SuppressedAlert, extraSuppressedTotal int, incomplete bool)
+	AbortEvaluation(evalID uint64)
+}
+
+type evalIDContextKey struct{}
+
+func withEvalID(ctx context.Context, evalID uint64) context.Context {
+	return context.WithValue(ctx, evalIDContextKey{}, evalID)
+}
+
+func evalIDFromContext(ctx context.Context) (uint64, bool) {
+	id, ok := ctx.Value(evalIDContextKey{}).(uint64)
+	return id, ok && id != 0
+}
+
 type Executor struct {
 	alertCli    AlertCli
 	alertAddr   string
@@ -45,6 +65,11 @@ type Executor struct {
 	tags map[string]string
 
 	querySlots chan struct{}
+
+	// deliveryStatus publishes NotificationDelivery conditions. Open starts it when a Kubernetes
+	// client is configured; it outlives Close so outcomes settled during the notification drain
+	// can still be written, and CloseDeliveryStatus stops it.
+	deliveryStatus *deliveryStatusWriter
 
 	wg      sync.WaitGroup
 	closeFn context.CancelFunc
@@ -106,6 +131,9 @@ func (e *Executor) Open(ctx context.Context) error {
 	ctx, e.closeFn = context.WithCancel(ctx)
 	logger.Infof("Begin executing %d queries", len(e.ruleStore.Rules()))
 
+	if e.ctrlCli != nil {
+		e.deliveryStatus = newDeliveryStatusWriter(e.ctrlCli, e.clock)
+	}
 	e.syncWorkers(ctx)
 	e.wg.Add(1)
 	go e.periodicSync(ctx)
@@ -127,12 +155,14 @@ func (e *Executor) newWorker(rule *rules.Rule) *worker {
 		HandlerFn:        e.HandlerFn,
 		CtrlClient:       e.ctrlCli,
 		sharedQuerySlots: e.querySlots,
+		deliveryStatus:   e.deliveryStatus,
 		Clock:            e.clock,
 	})
 }
 
 // Close cancels the executor context, then waits for every goroutine the
 // executor owns to drain: the tracked workers and the periodicSync loop.
+// The delivery status writer keeps running until CloseDeliveryStatus.
 func (e *Executor) Close() error {
 	if e.closeFn != nil {
 		e.closeFn()
@@ -155,6 +185,15 @@ func (e *Executor) Close() error {
 	}
 
 	return nil
+}
+
+// CloseDeliveryStatus attempts the delivery outcomes still to be written, within one shutdown budget,
+// and stops the delivery status writer. Call it after the alert client has drained, so outcomes that
+// settle during the drain can still be written.
+func (e *Executor) CloseDeliveryStatus() {
+	if e.deliveryStatus != nil {
+		e.deliveryStatus.Close()
+	}
 }
 
 // HandlerFn converts rows of a query to Alerts.
@@ -190,6 +229,23 @@ func (e *Executor) HandlerFn(ctx context.Context, endpoint string, qc *QueryCont
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	if evalCli, ok := e.alertCli.(EvaluationAlertCli); ok {
+		if evalID, hasEval := evalIDFromContext(ctx); hasEval {
+			err = evalCli.EnqueueEvaluation(ctx, evalID, a)
+		} else {
+			err = evalCli.Create(ctx, addr, a)
+		}
+		if contextErr := ctx.Err(); contextErr != nil {
+			return contextErr
+		}
+		if err != nil {
+			logger.Errorf("Failed to create Notification: %s\n", err)
+			metrics.NotificationUnhealthy.WithLabelValues(qc.Rule.Namespace, qc.Rule.Name).Set(1)
+		}
+		return nil
+	}
+
 	err = e.alertCli.Create(ctx, addr, a)
 	if contextErr := ctx.Err(); contextErr != nil {
 		return contextErr
