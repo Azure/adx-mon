@@ -48,6 +48,10 @@ max-table-segment-count = 1000
 wal-flush-interval-ms = 100
 # Maximum number of concurrent transfers.
 max-transfer-concurrency = 100
+# Maximum idle HTTP connections per host for Collector segment transfers to the ingestor. Zero uses the default of 5. The total connection cap per host remains 5, so values above 5 do not retain additional connections.
+transfer-max-idle-conns-per-host = 5
+# Maximum time in seconds to keep an idle HTTP connection for Collector segment transfers to the ingestor. Zero uses the default of 90 seconds.
+transfer-idle-conn-timeout-seconds = 90
 # Storage directory for the WAL and log cursors.
 storage-dir = '/var/lib/adx-mon'
 # Enable pprof endpoints.
