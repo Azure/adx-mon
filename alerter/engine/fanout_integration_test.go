@@ -302,7 +302,7 @@ const (
 	testedHookURL  = "http://delivery-tested.example:8080"
 )
 
-var errBadRequest = &alert.StatusError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}
+var errBadRequest = &alert.StatusError{StatusCode: http.StatusBadRequest}
 
 // deliverySender answers the tested webhook with respond and accepts everything on the others.
 type deliverySender func(a alert.Alert) error

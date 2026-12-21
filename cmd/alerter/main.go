@@ -50,7 +50,7 @@ func (f *repeatedStringFlag) String() string {
 	if f == nil || len(f.values) == 0 {
 		return ""
 	}
-	return strings.Join(f.values, ", ")
+	return "[redacted]"
 }
 
 func (f *repeatedStringFlag) Values() []string {

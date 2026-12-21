@@ -2,6 +2,7 @@ package alert
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,12 +69,11 @@ const (
 // ErrClientClosed is returned when attempting to enqueue an alert after FanoutClient shutdown has begun.
 var ErrClientClosed = errors.New("alert fanout client is closed")
 
-// Endpoint holds a validated, normalized webhook target URL and the address it was configured with.
+// Endpoint separates the delivery URL from its public identifier.
 type Endpoint struct {
 	// URL is the full normalized "<base>/alerts[?query]" target used strictly for HTTP delivery.
 	URL string
-	// ID is the address as configured, without surrounding spaces. It names the endpoint in logs,
-	// metrics and AlertRule status.
+	// ID is an opaque, stable identifier for logs, metrics and AlertRule status.
 	ID string
 }
 
@@ -103,14 +103,14 @@ func ParseBaseEndpoint(raw string) (Endpoint, error) {
 	}
 
 	normalized := alertsURL.String()
+	digest := sha256.Sum256([]byte(normalized))
 	return Endpoint{
 		URL: normalized,
-		ID:  trimmed,
+		ID:  fmt.Sprintf("webhook-%x", digest[:8]),
 	}, nil
 }
 
-// ResolveBaseEndpoints validates and deduplicates webhook base addresses in order. Of the addresses
-// that normalize to the same URL, the first is kept, so the first configured form names the endpoint.
+// ResolveBaseEndpoints validates and deduplicates webhook base addresses by normalized URL in order.
 func ResolveBaseEndpoints(rawAddrs []string) ([]Endpoint, error) {
 	seen := make(map[string]struct{}, len(rawAddrs))
 	out := make([]Endpoint, 0, len(rawAddrs))
@@ -131,11 +131,12 @@ func ResolveBaseEndpoints(rawAddrs []string) ([]Endpoint, error) {
 func parseAndValidateHTTPURL(trimmed string) (*url.URL, error) {
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("invalid notification endpoint URL: %w", err)
+		// Even the inner parse error can contain fragments of the configured URL.
+		return nil, errors.New(invalidEndpointURL)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("invalid notification endpoint scheme %q: must be http or https", u.Scheme)
+		return nil, errors.New("notification endpoint scheme must be http or https")
 	}
 	if u.Opaque != "" || u.Host == "" || u.Hostname() == "" {
 		return nil, errors.New("invalid notification endpoint: host must not be empty")
@@ -182,7 +183,7 @@ type EvalMeta struct {
 
 // EndpointDeliveryOutcome is one endpoint's settled delivery result for an evaluation.
 type EndpointDeliveryOutcome struct {
-	// EndpointID is the endpoint's address as configured.
+	// EndpointID is the same opaque ID used in logs and metrics.
 	EndpointID string
 	// Attempted reports whether the evaluation handed this endpoint any notification.
 	Attempted bool
@@ -480,7 +481,7 @@ func NewFanoutClient(baseAddrs []string, opts ...FanoutOption) (*FanoutClient, e
 	}, nil
 }
 
-// EndpointIDs returns the endpoints' addresses as configured, in configured deduplicated order.
+// EndpointIDs returns opaque IDs in configured deduplicated order.
 func (f *FanoutClient) EndpointIDs() []string {
 	out := make([]string, len(f.queues))
 	for i, q := range f.queues {
@@ -950,13 +951,13 @@ func (q *endpointQueue) popHeadRawLocked() queuedItem {
 func (q *endpointQueue) logAndCountOverflowDrop(dropped queuedItem) {
 	if dropped.sizeBytes > q.maxAlertBytes {
 		q.recordDrop(dropped.rule, DropReasonOversized, true)
-		logger.Warnf("Notification payload size (%d bytes) exceeds the %d byte limit for %s; dropped oversized alert %q (source=%s)",
-			dropped.sizeBytes, q.maxAlertBytes, q.endpoint.ID, dropped.alert.Title, dropped.alert.Source)
+		logger.Warnf("Dropped notification for %s: payload size (%d bytes) exceeds the %d byte limit",
+			q.endpoint.ID, dropped.sizeBytes, q.maxAlertBytes)
 		return
 	}
 	q.recordDrop(dropped.rule, DropReasonOverflow, true)
-	logger.Warnf("Notification queue overflow (maxItems=%d) for %s; dropped oldest queued alert %q (source=%s)",
-		q.maxQueueItems, q.endpoint.ID, dropped.alert.Title, dropped.alert.Source)
+	logger.Warnf("Notification queue overflow (maxItems=%d) for %s; dropped oldest queued alert",
+		q.maxQueueItems, q.endpoint.ID)
 }
 
 func (q *endpointQueue) sealEvaluation(evalID uint64, forceThrottled bool, extraSuppressed []SuppressedAlert, extraSuppressedTotal int, incomplete, aborted bool) {
@@ -1258,41 +1259,31 @@ func (q *endpointQueue) deliverItem(workerCtx context.Context, item queuedItem) 
 		}
 
 		if !q.clock.Now().Before(item.deadline) {
-			logger.Warnf("Dropping expired alert %q (source=%s) for %s after exceeding %s TTL",
-				item.alert.Title, item.alert.Source, q.endpoint.ID, q.maxItemAge)
+			logger.Warnf("Dropping expired alert for %s after exceeding %s TTL", q.endpoint.ID, q.maxItemAge)
 			q.finishItem(item, DropReasonTTLExpired, true)
 			return
 		}
 
 		err, timedOut, ttlExpired, attempted := q.sendOnce(workerCtx, item)
 		if !attempted {
-			logger.Warnf("Dropping expired alert %q (source=%s) for %s after exceeding %s TTL",
-				item.alert.Title, item.alert.Source, q.endpoint.ID, q.maxItemAge)
+			logger.Warnf("Dropping expired alert for %s after exceeding %s TTL", q.endpoint.ID, q.maxItemAge)
 			q.finishItem(item, DropReasonTTLExpired, true)
 			return
 		}
-		// A failure or 429 the receiver already answered counts even when shutdown cut off reading
-		// the rest of its response, and so does a 5xx on the last allowed attempt.
-		if workerCtx.Err() != nil && !timedOut && !receiverRejected(err, attempt >= q.maxRetries) {
+		// Shutdown can interrupt a body read after the receiver has already accepted or rejected the alert.
+		if err != nil && workerCtx.Err() != nil && !timedOut && !receiverRejected(err, attempt >= q.maxRetries) {
 			q.finishItem(item, DropReasonShutdown, false)
 			return
 		}
 		if ttlExpired {
 			metrics.NotificationsSentTotal.WithLabelValues(q.endpoint.ID, OutcomePermanentError).Inc()
-			if err != nil {
-				logger.Warnf("Dropping alert %q (source=%s) for %s after TTL expired (%s): %s",
-					item.alert.Title, item.alert.Source, q.endpoint.ID, q.maxItemAge, err)
-			} else {
-				logger.Warnf("Dropping alert %q (source=%s) for %s after TTL expired (%s) during delivery",
-					item.alert.Title, item.alert.Source, q.endpoint.ID, q.maxItemAge)
-			}
+			logger.Warnf("Dropping alert for %s after TTL expired (%s) during delivery", q.endpoint.ID, q.maxItemAge)
 			q.finishItem(item, DropReasonTTLExpired, true)
 			return
 		}
 		if err != nil && errors.Is(err, ErrTooManyRequests) {
 			metrics.NotificationsSentTotal.WithLabelValues(q.endpoint.ID, OutcomeThrottled).Inc()
-			logger.Warnf("Notification throttled (HTTP 429) for alert %q (source=%s) on %s",
-				item.alert.Title, item.alert.Source, q.endpoint.ID)
+			logger.Warnf("Notification throttled (HTTP 429) on %s", q.endpoint.ID)
 			q.handleHTTP429(item)
 			return
 		}
@@ -1305,16 +1296,14 @@ func (q *endpointQueue) deliverItem(workerCtx context.Context, item queuedItem) 
 
 		if !isRetryableDeliveryError(err, timedOut) {
 			metrics.NotificationsSentTotal.WithLabelValues(q.endpoint.ID, OutcomePermanentError).Inc()
-			logger.Errorf("Permanent failure delivering alert %q (source=%s) to %s: %s",
-				item.alert.Title, item.alert.Source, q.endpoint.ID, err)
+			logger.Errorf("Permanent failure delivering alert to %s: %s", q.endpoint.ID, deliveryDiagnostic(err))
 			q.finishItem(item, DropReasonPermanentError, true)
 			return
 		}
 
 		if attempt >= q.maxRetries {
 			metrics.NotificationsSentTotal.WithLabelValues(q.endpoint.ID, OutcomePermanentError).Inc()
-			logger.Errorf("Exhausted %d retries delivering alert %q (source=%s) to %s: %s",
-				q.maxRetries, item.alert.Title, item.alert.Source, q.endpoint.ID, err)
+			logger.Errorf("Exhausted %d retries delivering alert to %s: %s", q.maxRetries, q.endpoint.ID, deliveryDiagnostic(err))
 			q.finishItem(item, DropReasonRetriesExhausted, true)
 			return
 		}
@@ -1322,8 +1311,7 @@ func (q *endpointQueue) deliverItem(workerCtx context.Context, item queuedItem) 
 		remainingTTL := item.deadline.Sub(q.clock.Now())
 		if remainingTTL <= 0 {
 			metrics.NotificationsSentTotal.WithLabelValues(q.endpoint.ID, OutcomePermanentError).Inc()
-			logger.Warnf("Dropping alert %q (source=%s) for %s after TTL expired (%s): %s",
-				item.alert.Title, item.alert.Source, q.endpoint.ID, q.maxItemAge, err)
+			logger.Warnf("Dropping alert for %s after TTL expired (%s)", q.endpoint.ID, q.maxItemAge)
 			q.finishItem(item, DropReasonTTLExpired, true)
 			return
 		}
@@ -1331,8 +1319,8 @@ func (q *endpointQueue) deliverItem(workerCtx context.Context, item queuedItem) 
 		metrics.NotificationsSentTotal.WithLabelValues(q.endpoint.ID, OutcomeRetry).Inc()
 		delay := q.jitteredBackoff(attempt)
 		sleepDur := min(delay, remainingTTL)
-		logger.Warnf("Transient error delivering alert %q (source=%s) to %s (attempt %d/%d), retrying in %s: %s",
-			item.alert.Title, item.alert.Source, q.endpoint.ID, attempt+1, q.maxRetries+1, sleepDur, err)
+		logger.Warnf("Transient error delivering alert to %s (attempt %d/%d), retrying in %s: %s",
+			q.endpoint.ID, attempt+1, q.maxRetries+1, sleepDur, deliveryDiagnostic(err))
 
 		timer := q.clock.NewTimer(sleepDur)
 		select {
@@ -1541,6 +1529,18 @@ func (q *endpointQueue) jitteredBackoff(attempt int) time.Duration {
 
 type retryClassifier interface {
 	Retryable() bool
+}
+
+// A custom Sender can return an error containing the URL or payload. Only log known diagnostics.
+func deliveryDiagnostic(err error) string {
+	switch e := err.(type) {
+	case *StatusError:
+		return e.Error()
+	case *deliveryError:
+		return e.Error()
+	default:
+		return "notification request failed"
+	}
 }
 
 // receiverRejected reports whether err is a final answer from the receiver: HTTP 429, a status that

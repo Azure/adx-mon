@@ -116,11 +116,22 @@ func (r *AlerterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return ctrl.Result{}, nil
 }
 
+// The Deployment name is fixed, so a namespaced lookup alone cannot establish ownership.
+func (r *AlerterReconciler) getDeployment(ctx context.Context, alerter *adxmonv1.Alerter, deployment *appsv1.Deployment) error {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: alerter.Namespace, Name: "alerter"}, deployment); err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(deployment, alerter) {
+		return fmt.Errorf("Deployment %s/alerter is not controlled by Alerter %s", alerter.Namespace, alerter.Name)
+	}
+	return nil
+}
+
 // reconcileDeployment directly compares and updates image, --alerter-address=, and --kusto-endpoint=
 // on Deployment/alerter without mutating Alerter.Spec or calling StoreAppliedProvisioningState.
 func (r *AlerterReconciler) reconcileDeployment(ctx context.Context, alerter *adxmonv1.Alerter) (updated bool, exists bool, err error) {
 	var deployment appsv1.Deployment
-	if err := r.Get(ctx, client.ObjectKey{Namespace: alerter.GetNamespace(), Name: "alerter"}, &deployment); err != nil {
+	if err := r.getDeployment(ctx, alerter, &deployment); err != nil {
 		if errors.IsNotFound(err) {
 			return false, false, nil
 		}
@@ -201,7 +212,7 @@ func desiredAlerterArgs(currentArgs, alerterEndpoints, kustoEndpoints []string) 
 
 func (r *AlerterReconciler) IsReady(ctx context.Context, alerter *adxmonv1.Alerter) (ctrl.Result, error) {
 	var deploy appsv1.Deployment
-	if err := r.Get(ctx, client.ObjectKey{Namespace: alerter.GetNamespace(), Name: "alerter"}, &deploy); err != nil {
+	if err := r.getDeployment(ctx, alerter, &deploy); err != nil {
 		if errors.IsNotFound(err) {
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
@@ -281,7 +292,7 @@ func (r *AlerterReconciler) CreateAlerter(ctx context.Context, alerter *adxmonv1
 			}
 			if obj.GetKind() == "Deployment" && obj.GetName() == "alerter" {
 				var existingDeploy appsv1.Deployment
-				if err := r.Get(ctx, client.ObjectKey{Namespace: alerter.GetNamespace(), Name: "alerter"}, &existingDeploy); err != nil {
+				if err := r.getDeployment(ctx, alerter, &existingDeploy); err != nil {
 					return ctrl.Result{}, fmt.Errorf("failed to get existing Deployment alerter: %w", err)
 				}
 				if applyDesiredDeploymentSpec(&existingDeploy, alerter, data) {
@@ -400,7 +411,9 @@ func (r *AlerterReconciler) templateData(ctx context.Context, alerter *adxmonv1.
 			return false, nil, fmt.Errorf("ADXCluster is not ready")
 		}
 		if endpoint := resolvedClusterEndpoint(&cluster); endpoint != "" {
-			kustoEndpoints = append(kustoEndpoints, endpoint)
+			for _, db := range cluster.Spec.Databases {
+				kustoEndpoints = append(kustoEndpoints, db.DatabaseName+"="+endpoint)
+			}
 		}
 	}
 	slices.Sort(kustoEndpoints)

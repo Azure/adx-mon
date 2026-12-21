@@ -96,7 +96,7 @@ func TestCloseCleansUpAfterHTTPShutdownTimeout(t *testing.T) {
 // TestCloseDrainPersistsDeliveryFailure shuts the whole service down while a webhook takes 46 s to
 // reject a notification. The rejection settles inside the 50 s drain, so the AlertRule ends with
 // NotificationDelivery DeliveryFailed, and its status, the delivery log and /metrics name the webhook
-// by its address as configured.
+// by the same opaque ID without exposing the address or alert content.
 func TestCloseDrainPersistsDeliveryFailure(t *testing.T) {
 	var logs lockedBuffer
 	prevLogger := slog.Default()
@@ -129,11 +129,11 @@ func TestCloseDrainPersistsDeliveryFailure(t *testing.T) {
 		alert.WithSender(webhookFunc(func(context.Context, string, alert.Alert) error {
 			close(posted)
 			<-answer
-			return &alert.StatusError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request", Body: "invalid payload"}
+			return fmt.Errorf("private sender detail: %s: %w", webhookURL, &alert.StatusError{StatusCode: http.StatusBadRequest})
 		})))
 	require.NoError(t, err)
 	endpointID := l.alertCli.EndpointIDs()[0]
-	require.Equal(t, webhookURL, endpointID, "the status message and the metric label name the address as configured")
+	require.NotEmpty(t, endpointID)
 	l.executor = engine.NewExecutor(engine.ExecutorOpts{AlertCli: l.alertCli, KustoClient: oneRowKusto{}, RuleStore: l.ruleStore,
 		Region: "westus2", Concurrency: 1, CtrlCli: ctrlCli})
 
@@ -177,6 +177,11 @@ func TestCloseDrainPersistsDeliveryFailure(t *testing.T) {
 	require.Contains(t, scrape.Body.String(), fmt.Sprintf(`adxmon_alerter_rule_notification_failures_total{endpoint=%q,name="slow-hook",namespace="shutdown-ns",reason="permanent_error"}`, endpointID))
 
 	require.Contains(t, logs.String(), endpointID)
+	for _, secret := range []string{"hookuser", "HOOK_PASSWORD", "webhook.example", "HOOK_PATH_SECRET", "HOOK_QUERY_SECRET", "slow-hook-row", "private sender detail"} {
+		require.NotContains(t, logs.String(), secret)
+		require.NotContains(t, cond.Message, secret)
+		require.NotContains(t, scrape.Body.String(), secret)
+	}
 	require.Zero(t, l.alertCli.PendingEvaluations())
 }
 

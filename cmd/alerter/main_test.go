@@ -57,7 +57,7 @@ func TestAlerterAddressFlag_OmittedRepeatAndCommas(t *testing.T) {
 			return validateAlertAddrs(alertAddrsFromContext(ctx))
 		})
 
-		err := app.Run([]string{"alerter", "--alerter-address=ftp://hooks.example.com/hook"})
-		require.Error(t, err)
+		err := app.Run([]string{"alerter", "--alerter-address=https://user:secret@hooks.example.com:SECRET_PORT/path?sig=SECRET"})
+		require.EqualError(t, err, "invalid --alerter-address: invalid notification endpoint URL")
 	})
 }

@@ -100,7 +100,7 @@ func TestParseBaseEndpoint_ValidationJoiningAndDeduplication(t *testing.T) {
 			ep, err := alert.ParseBaseEndpoint(tc.raw)
 			require.NoError(t, err, tc.raw)
 			require.Equal(t, tc.wantURL, ep.URL)
-			require.Equal(t, tc.raw, ep.ID)
+			require.Regexp(t, `^webhook-[0-9a-f]{16}$`, ep.ID)
 		}
 	})
 
@@ -119,6 +119,19 @@ func TestParseBaseEndpoint_ValidationJoiningAndDeduplication(t *testing.T) {
 			_, err := alert.ParseBaseEndpoint(bad)
 			require.Error(t, err, "expected error for %q", bad)
 		}
+		_, err := alert.ParseBaseEndpoint("secret-scheme://example.org/path")
+		require.EqualError(t, err, "notification endpoint scheme must be http or https")
+	})
+
+	t.Run("opaque IDs track normalized delivery URLs", func(t *testing.T) {
+		a, err := alert.ParseBaseEndpoint("https://USER:SECRET@HOOK.example/path/?sig=one#fragment")
+		require.NoError(t, err)
+		b, err := alert.ParseBaseEndpoint("https://USER:SECRET@hook.example/path?sig=one")
+		require.NoError(t, err)
+		c, err := alert.ParseBaseEndpoint("https://USER:SECRET@hook.example/path?sig=two")
+		require.NoError(t, err)
+		require.Equal(t, a.ID, b.ID)
+		require.NotEqual(t, a.ID, c.ID)
 	})
 
 	t.Run("deduplicates normalized endpoints in order", func(t *testing.T) {
@@ -132,14 +145,13 @@ func TestParseBaseEndpoint_ValidationJoiningAndDeduplication(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, eps, 3)
 		require.Equal(t, "http://a.example:8080/alerts", eps[0].URL)
-		require.Equal(t, "http://a.example:8080", eps[0].ID, "the first configured form names a deduplicated endpoint")
 		require.Equal(t, "https://b.example/hook/alerts?x=1", eps[1].URL)
 		require.Equal(t, "http://c.example/alerts/alerts", eps[2].URL)
 	})
 }
 
-func TestClientAndFanout_Strict201AndErrorBodyCap(t *testing.T) {
-	t.Run("error body read is capped at 4 KiB and non-201 non-5xx statuses fail permanently without retry", func(t *testing.T) {
+func TestClientAndFanout_Strict201AndStatusOnlyErrors(t *testing.T) {
+	t.Run("non-201 non-5xx statuses fail permanently without leaking the body", func(t *testing.T) {
 		for _, code := range []int{http.StatusOK, http.StatusNoContent, http.StatusBadRequest, http.StatusNotFound} {
 			t.Run(fmt.Sprintf("status_%d", code), func(t *testing.T) {
 				var hits atomic.Int32
@@ -164,9 +176,7 @@ func TestClientAndFanout_Strict201AndErrorBodyCap(t *testing.T) {
 				require.ErrorAs(t, rawErr, &statusErr)
 				require.Equal(t, code, statusErr.StatusCode)
 				require.False(t, statusErr.Retryable())
-				if code != http.StatusNoContent {
-					require.Len(t, statusErr.Body, 4*1024)
-				}
+				require.EqualError(t, rawErr, fmt.Sprintf("write failed: HTTP %d", code))
 				hits.Store(0)
 
 				ns := "strict-ns"
@@ -257,7 +267,7 @@ func TestFanoutClient_RetriesWithExponentialBackoffJitterAnd5mTTL(t *testing.T) 
 			n := attempts.Add(1)
 			attemptReady <- n
 			if n <= 3 {
-				return &alert.StatusError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}
+				return &alert.StatusError{StatusCode: http.StatusServiceUnavailable}
 			}
 			return nil
 		})
@@ -639,7 +649,7 @@ func TestFanoutClient_EvaluationSettlement(t *testing.T) {
 	}
 	oversized := row("oversized")
 	oversized.Description = strings.Repeat("x", alert.DefaultMaxAlertBytes)
-	badRequest := &alert.StatusError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}
+	badRequest := &alert.StatusError{StatusCode: http.StatusBadRequest}
 	attempted := alert.EndpointDeliveryOutcome{Attempted: true}
 
 	cases := []struct {
@@ -910,13 +920,14 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 	})
 
 	t.Run("an answer whose body is still being read at the 50s deadline counts unless a retry would follow it", func(t *testing.T) {
-		unavailable := &alert.StatusError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}
+		unavailable := &alert.StatusError{StatusCode: http.StatusServiceUnavailable}
 		for _, tc := range []struct {
 			earlier503s int
 			answer      error
 			want        alert.EndpointDeliveryOutcome
 		}{
-			{0, &alert.StatusError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}, alert.EndpointDeliveryOutcome{Attempted: true, FailureReason: alert.DropReasonPermanentError}},
+			{0, nil, alert.EndpointDeliveryOutcome{Attempted: true}},
+			{0, &alert.StatusError{StatusCode: http.StatusBadRequest}, alert.EndpointDeliveryOutcome{Attempted: true, FailureReason: alert.DropReasonPermanentError}},
 			{0, alert.ErrTooManyRequests, alert.EndpointDeliveryOutcome{Attempted: true, Throttled: true}},
 			// The fourth attempt is the last one allowed, so its 503 exhausts the retries.
 			{3, unavailable, alert.EndpointDeliveryOutcome{Attempted: true, FailureReason: alert.DropReasonRetriesExhausted}},
@@ -941,6 +952,7 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 			require.NoError(t, err)
 			epID := fc.EndpointIDs()[0]
 			beforeRetry := metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeRetry))
+			beforeSuccess := metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeSuccess))
 			beforeShutdownDrops := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown))
 			require.NoError(t, fc.Open(context.Background()))
 			var settled []alert.EvalDeliverySummary
@@ -968,8 +980,11 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 			require.Equal(t, []alert.EndpointDeliveryOutcome{tc.want}, settled[0].Endpoints)
 			require.Equal(t, beforeRetry+float64(tc.earlier503s), metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeRetry)),
 				"no retry is counted for the answer the deadline cut off")
-			if tc.want == (alert.EndpointDeliveryOutcome{EndpointID: epID, Attempted: true}) {
-				// A success would give the same outcome, so check that the deadline cut the delivery off.
+			if tc.answer == nil {
+				require.False(t, settled[0].Aborted)
+				require.Equal(t, beforeSuccess+1, metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeSuccess)))
+				require.Equal(t, beforeShutdownDrops, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown)))
+			} else if tc.want == (alert.EndpointDeliveryOutcome{EndpointID: epID, Attempted: true}) {
 				require.True(t, settled[0].Aborted)
 				require.Equal(t, beforeShutdownDrops+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown)))
 			}
@@ -1257,7 +1272,7 @@ func TestClientAndFanout_Truncated400BodyStillFailsPermanentlyWithoutRetry(t *te
 		conn, buf, err := hj.Hijack()
 		require.NoError(t, err)
 		// Declare Content-Length: 500 on a 400 response, send 7 bytes, and close socket -> io.ErrUnexpectedEOF
-		_, _ = buf.WriteString("HTTP/1.1 400 Bad Request\r\nContent-Length: 500\r\nConnection: close\r\n\r\npartial")
+		_, _ = buf.WriteString("HTTP/1.1 400 SECRET_REASON\r\nContent-Length: 500\r\nConnection: close\r\n\r\npartial")
 		_ = buf.Flush()
 		_ = conn.Close()
 	}))
@@ -1268,6 +1283,7 @@ func TestClientAndFanout_Truncated400BodyStillFailsPermanentlyWithoutRetry(t *te
 	var statusErr *alert.StatusError
 	require.ErrorAs(t, cli.Create(context.Background(), srv.URL+"/alerts", alert.Alert{Title: "truncated-400"}), &statusErr)
 	require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+	require.EqualError(t, statusErr, "write failed: HTTP 400")
 	require.False(t, statusErr.Retryable())
 	hits.Store(0)
 
@@ -1312,6 +1328,7 @@ func TestClientAndFanout_Truncated502BodyIsRetried(t *testing.T) {
 	var statusErr *alert.StatusError
 	require.ErrorAs(t, cli.Create(context.Background(), srv.URL+"/alerts", alert.Alert{Title: "truncated-502"}), &statusErr)
 	require.Equal(t, http.StatusBadGateway, statusErr.StatusCode)
+	require.EqualError(t, statusErr, "write failed: HTTP 502")
 	require.True(t, statusErr.Retryable())
 	hits.Store(0)
 
@@ -1348,7 +1365,7 @@ func TestFanoutClient_RequestBuildErrorIsNotRetried(t *testing.T) {
 		// Endpoints are validated before delivery, so hand the real client a URL it cannot build a request for.
 		alert.WithSender(senderFunc(func(ctx context.Context, _ string, a alert.Alert) error {
 			attempts.Add(1)
-			buildErr = cli.Create(ctx, "http://receiver.example:port/alerts", a)
+			buildErr = cli.Create(ctx, "http://receiver.example:SECRET_PORT/SECRET_PATH?sig=SECRET_TOKEN", a)
 			return buildErr
 		})),
 	)
@@ -1365,7 +1382,7 @@ func TestFanoutClient_RequestBuildErrorIsNotRetried(t *testing.T) {
 	require.NoError(t, fc.Close())
 
 	require.Equal(t, int32(1), attempts.Load(), "a request that cannot be built must not be retried")
-	require.Error(t, buildErr, "a request that cannot be built must fail")
+	require.EqualError(t, buildErr, "invalid notification endpoint URL")
 	var parseErr *url.Error
 	require.ErrorAs(t, buildErr, &parseErr)
 	var rc interface{ Retryable() bool }
@@ -1379,7 +1396,10 @@ func TestClientAndFanout_RefusedConnectionIsRetried(t *testing.T) {
 	const refused = "http://127.0.0.1:1" // nothing listens on port 1
 	cli, err := alert.NewClient(time.Second)
 	require.NoError(t, err)
-	require.Error(t, cli.Create(context.Background(), refused+"/alerts", alert.Alert{Title: "refused-connection"}))
+	err = cli.Create(context.Background(), refused+"/SECRET_PATH?sig=SECRET_TOKEN", alert.Alert{Title: "refused-connection"})
+	require.EqualError(t, err, "notification request failed")
+	var transportErr *url.Error
+	require.ErrorAs(t, err, &transportErr)
 
 	fc, err := alert.NewFanoutClient(
 		[]string{refused},
@@ -1701,10 +1721,9 @@ func TestFanoutClient_SendOnceCappedAtItemDeadline(t *testing.T) {
 		require.Equal(t, beforeSuccess, metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeSuccess)))
 	})
 
-	t.Run("429 response whose body stalls past item.deadline is classified as ttl_expired rather than throttled", func(t *testing.T) {
+	t.Run("429 headers trigger throttling without waiting for a stalled response body", func(t *testing.T) {
 		releaseBody := make(chan struct{})
 		releaseBodyOnce := sync.OnceFunc(func() { close(releaseBody) })
-		defer releaseBodyOnce()
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
@@ -1728,8 +1747,7 @@ func TestFanoutClient_SendOnceCappedAtItemDeadline(t *testing.T) {
 		fc, err := alert.NewFanoutClient(
 			[]string{srv.URL},
 			alert.WithConcurrency(1),
-			alert.WithTimeout(5*time.Second),
-			alert.WithMaxItemAge(60*time.Millisecond),
+			alert.WithTimeout(30*time.Second),
 		)
 		require.NoError(t, err)
 		epID := fc.EndpointIDs()[0]
@@ -1750,15 +1768,14 @@ func TestFanoutClient_SendOnceCappedAtItemDeadline(t *testing.T) {
 		}))
 
 		require.Eventually(t, func() bool {
-			return metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonTTLExpired)) == beforeTTL+1
+			return metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonThrottled)) == beforeThrottledDrop+1
 		}, 3*time.Second, 5*time.Millisecond)
 
 		releaseBodyOnce()
 		require.NoError(t, fc.Close())
 
-		require.Equal(t, beforeTTL+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonTTLExpired)))
-		require.Equal(t, beforeThrottledDrop, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonThrottled)))
-		require.Equal(t, beforeThrottledSent, metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeThrottled)))
-		require.Equal(t, float64(1), metricValue(t, metrics.NotificationUnhealthy.WithLabelValues("ns", "stalled-429-ttl")))
+		require.Equal(t, beforeTTL, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonTTLExpired)))
+		require.Equal(t, beforeThrottledDrop+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonThrottled)))
+		require.Equal(t, beforeThrottledSent+1, metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeThrottled)))
 	})
 }

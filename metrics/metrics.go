@@ -244,28 +244,28 @@ var (
 		Namespace: Namespace,
 		Subsystem: "alerter",
 		Name:      "notifications_sent_total",
-		Help:      "Counter of alert notification HTTP delivery attempts by endpoint address and outcome.",
+		Help:      "Counter of alert notification HTTP delivery attempts by endpoint ID and outcome.",
 	}, []string{"endpoint", "outcome"})
 
 	NotificationsDroppedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Subsystem: "alerter",
 		Name:      "notifications_dropped_total",
-		Help:      "Counter of alert notifications dropped per endpoint address by reason.",
+		Help:      "Counter of alert notifications dropped per endpoint ID by reason.",
 	}, []string{"endpoint", "reason"})
 
 	RuleNotificationFailuresTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Subsystem: "alerter",
 		Name:      "rule_notification_failures_total",
-		Help:      "Counter of alert notification failures and drops per AlertRule, endpoint address, and reason.",
+		Help:      "Counter of alert notification failures and drops per AlertRule, endpoint ID, and reason.",
 	}, []string{"namespace", "name", "endpoint", "reason"})
 
 	EndpointQueueDepth = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: Namespace,
 		Subsystem: "alerter",
 		Name:      "endpoint_queue_depth",
-		Help:      "Current number of queued alert notifications waiting for delivery per endpoint address.",
+		Help:      "Current number of queued alert notifications waiting for delivery per endpoint ID.",
 	}, []string{"endpoint"})
 
 	AlertRuleEvaluationDurationSeconds = promauto.NewHistogram(prometheus.HistogramOpts{

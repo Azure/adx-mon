@@ -224,7 +224,6 @@ func (e *Executor) HandlerFn(ctx context.Context, endpoint string, qc *QueryCont
 	}
 
 	addr := fmt.Sprintf("%s/alerts", e.alertAddr)
-	logger.Debugf("Sending alert %s %v", addr, a)
 
 	if err := ctx.Err(); err != nil {
 		return err

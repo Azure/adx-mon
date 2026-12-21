@@ -33,8 +33,9 @@ func TestAlerterReconciler_IsReady(t *testing.T) {
 
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "alerter",
-			Namespace: "default",
+			Name:            "alerter",
+			Namespace:       "default",
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(alerter, adxmonv1.GroupVersion.WithKind("Alerter"))},
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: new(int32(2)),
@@ -86,6 +87,7 @@ func TestAlerterReconciler_CreateAlerter(t *testing.T) {
 			Endpoint:    "https://bring-your-own-adx-cluster",
 			Databases: []adxmonv1.ADXClusterDatabaseSpec{
 				{DatabaseName: "Metrics", TelemetryType: adxmonv1.DatabaseTelemetryMetrics},
+				{DatabaseName: "Logs", TelemetryType: adxmonv1.DatabaseTelemetryLogs},
 			},
 		},
 		Status: adxmonv1.ADXClusterStatus{
@@ -151,7 +153,8 @@ func TestAlerterReconciler_CreateAlerter(t *testing.T) {
 		"--alerter-address=http://notifier-a:8080",
 		"--alerter-address=https://notifier-b.example.com/team,prod?sig=1",
 		"--port=8080",
-		"--kusto-endpoint=https://bring-your-own-adx-cluster",
+		"--kusto-endpoint=Logs=https://bring-your-own-adx-cluster",
+		"--kusto-endpoint=Metrics=https://bring-your-own-adx-cluster",
 	}, dep.Spec.Template.Spec.Containers[0].Args)
 }
 
@@ -235,7 +238,7 @@ func TestAlerterReconciler_ReconcileUpdatesDeploymentDirectly(t *testing.T) {
 	require.Equal(t, []string{
 		"--alerter-address=http://legacy-notifier:8080",
 		"--port=8080",
-		"--kusto-endpoint=https://prod.kusto.windows.net",
+		"--kusto-endpoint=ProdDB=https://prod.kusto.windows.net",
 	}, dep.Spec.Template.Spec.Containers[0].Args)
 
 	// Mark Deployment ready and inject a custom flag to ensure unrelated args are preserved
@@ -243,7 +246,7 @@ func TestAlerterReconciler_ReconcileUpdatesDeploymentDirectly(t *testing.T) {
 		"--alerter-address=http://legacy-notifier:8080",
 		"--port=8080",
 		"--concurrency=20",
-		"--kusto-endpoint=https://prod.kusto.windows.net",
+		"--kusto-endpoint=ProdDB=https://prod.kusto.windows.net",
 	}
 	dep.Status.ReadyReplicas = *dep.Spec.Replicas
 	require.NoError(t, cli.Update(context.Background(), dep))
@@ -292,7 +295,7 @@ func TestAlerterReconciler_ReconcileUpdatesDeploymentDirectly(t *testing.T) {
 		"--alerter-address=http://notifier-2:8080",
 		"--port=8080",
 		"--concurrency=20",
-		"--kusto-endpoint=https://staging.kusto.windows.net",
+		"--kusto-endpoint=StageDB=https://staging.kusto.windows.net",
 	}, dep.Spec.Template.Spec.Containers[0].Args)
 
 	// Also verify Generation-bump update path updates Deployment/alerter in-place without AppliedProvisionState
@@ -311,11 +314,58 @@ func TestAlerterReconciler_ReconcileUpdatesDeploymentDirectly(t *testing.T) {
 		"--alerter-address=http://notifier-3:8080",
 		"--port=8080",
 		"--concurrency=20",
-		"--kusto-endpoint=https://staging.kusto.windows.net",
+		"--kusto-endpoint=StageDB=https://staging.kusto.windows.net",
 	}, dep.Spec.Template.Spec.Containers[0].Args)
 
 	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, alerter))
 	require.Empty(t, alerter.Spec.AppliedProvisionState)
+}
+
+func TestAlerterReconciler_RejectsForeignDeployment(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, adxmonv1.AddToScheme(scheme))
+	owner := &adxmonv1.Alerter{ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: "default", UID: "first-uid"}}
+	other := &adxmonv1.Alerter{
+		ObjectMeta: metav1.ObjectMeta{Name: "second", Namespace: "default", UID: "second-uid"},
+		Spec:       adxmonv1.AlerterSpec{Image: "other", NotificationEndpoint: "https://other.example"},
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "alerter", Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, adxmonv1.GroupVersion.WithKind("Alerter"))},
+		},
+	}
+	dep.Spec.Template.Spec.Containers = []corev1.Container{{Image: "original", Args: []string{"--alerter-address=https://original.example"}}}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(other, dep).WithStatusSubresource(other).Build()
+	r := &AlerterReconciler{Client: cli, Scheme: scheme}
+
+	_, err := r.CreateAlerter(t.Context(), other)
+	require.ErrorContains(t, err, "not controlled by Alerter")
+	_, _, err = r.reconcileDeployment(t.Context(), other)
+	require.ErrorContains(t, err, "not controlled by Alerter")
+	var got appsv1.Deployment
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &got))
+	require.Equal(t, dep.Spec, got.Spec)
+}
+
+func TestAlerterReconciler_InvalidEndpointIsNotCopiedIntoStatus(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, adxmonv1.AddToScheme(scheme))
+	alerter := &adxmonv1.Alerter{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "default"},
+		Spec:       adxmonv1.AlerterSpec{NotificationEndpoints: []string{"https://hook.example:SECRET_PORT/path?sig=SECRET"}},
+	}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(alerter).WithStatusSubresource(alerter).Build()
+	r := &AlerterReconciler{Client: cli, Scheme: scheme}
+	key := types.NamespacedName{Namespace: alerter.Namespace, Name: alerter.Name}
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(t.Context(), key, alerter))
+	cond := meta.FindStatusCondition(alerter.Status.Conditions, adxmonv1.AlerterConditionOwner)
+	require.NotNil(t, cond)
+	require.Equal(t, "InvalidSpec", cond.Reason)
+	require.Equal(t, "invalid notification endpoint URL", cond.Message)
 }
 
 func TestAlerterReconciler_RejectsConflictingNotificationEndpoints(t *testing.T) {

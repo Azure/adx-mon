@@ -402,7 +402,7 @@ func updateStatusWithConflictRetry(ctx context.Context, cli client.Client, key t
 // DeliveryFailed, else any HTTP 429 gives DeliveryThrottled, else DeliveryHealthy. An evaluation that
 // handed no endpoint a notification reports nothing, and so does one that shutdown cut off before it
 // failed or was throttled anywhere, so the previous condition stays. The message names endpoints by
-// their addresses as configured.
+// their opaque IDs, never by URL.
 func deliveryCondition(summary alert.EvalDeliverySummary) (metav1.Condition, bool) {
 	var attempted bool
 	var failed, throttled []string

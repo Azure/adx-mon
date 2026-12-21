@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Azure/adx-mon/alerter"
+	"github.com/Azure/adx-mon/alerter/alert"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/require"
@@ -440,8 +441,12 @@ func TestNewService_AlertAddrsValidationAndFakeLoopback(t *testing.T) {
 			require.NoError(t, err)
 		}
 		metricsText := buf.String()
-		// Each endpoint is labelled by the address it was first configured with.
-		require.Contains(t, metricsText, `adxmon_alerter_endpoint_queue_depth{endpoint="`+rawA+`"}`)
-		require.Contains(t, metricsText, `adxmon_alerter_endpoint_queue_depth{endpoint="`+rawB+`"}`)
+		for _, raw := range []string{rawA, rawB} {
+			ep, err := alert.ParseBaseEndpoint(raw)
+			require.NoError(t, err)
+			require.Contains(t, metricsText, `adxmon_alerter_endpoint_queue_depth{endpoint="`+ep.ID+`"}`)
+		}
+		require.NotContains(t, metricsText, "SECRET_SIG_A")
+		require.NotContains(t, metricsText, "SECRET_TOK_B")
 	})
 }
