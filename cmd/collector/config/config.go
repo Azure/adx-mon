@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"regexp"
@@ -90,22 +91,24 @@ type Config struct {
 	TLSCertFile        string            `toml:"tls-cert-file,omitempty" comment:"Optional path to the TLS cert bundle file."`
 	StorageBackend     string            `toml:"storage-backend,omitempty" comment:"Storage backend used for WAL segments. Valid values: adx, clickhouse."`
 
-	MaxConnections               int              `toml:"max-connections,omitempty" comment:"Maximum number of connections to accept."`
-	MaxBatchSize                 int              `toml:"max-batch-size,omitempty" comment:"Maximum number of samples to send in a single batch."`
-	MaxSegmentAgeSeconds         int              `toml:"max-segment-age-seconds,omitempty" comment:"Max segment agent in seconds."`
-	MaxSegmentSize               int64            `toml:"max-segment-size,omitempty" comment:"Maximum segment size in bytes."`
-	MaxSegmentCount              int64            `toml:"max-segment-count,omitempty" comment:"Maximum segment files allowed before signaling back-pressure. Defaults to 10000 when omitted or nonpositive."`
-	MaxDiskUsage                 int64            `toml:"max-disk-usage,omitempty" comment:"Maximum allowed size in bytes of all segments on disk."`
-	MaxTableDiskUsage            int64            `toml:"max-table-disk-usage,omitempty" comment:"Maximum WAL bytes per normalized database/table. Defaults to 10% of max-disk-usage."`
-	MaxTableSegmentCount         int64            `toml:"max-table-segment-count,omitempty" comment:"Maximum active and closed WAL files per table. Defaults to 10% of max-segment-count."`
-	DisableTableLimits           bool             `toml:"disable-table-limits,omitempty" comment:"Disable default table quotas; explicit table-limits still apply."`
-	EnforceTableLimits           bool             `toml:"enforce-table-limits,omitempty" comment:"Reject writes that exceed a table budget. When false (default) budgets are only measured and reported so limits can be sized from real traffic."`
-	TableLimits                  []wal.TableLimit `toml:"table-limits,omitempty" comment:"Overrides for normalized database/table backlog budgets."`
-	WALFlushIntervalMilliSeconds int              `toml:"wal-flush-interval-ms,omitempty" comment:"Interval to flush the WAL. (default 100)"`
-	MaxTransferConcurrency       int              `toml:"max-transfer-concurrency,omitempty" comment:"Maximum number of concurrent transfers."`
-	MaxBatchSegments             int              `toml:"max-batch-segments,omitempty" comment:"Maximum segments of a table sent to the ingestor in one transfer. (default 25)"`
-	TransferBatchSize            int64            `toml:"transfer-batch-size,omitempty" comment:"Size in bytes at which the segments of a table are sent to the ingestor in one transfer. Keep it below the ingestor's max-transfer-size. (default 4194304)"`
-	MaxTransferSize              int64            `toml:"max-transfer-size,omitempty" comment:"Maximum size in bytes of one transfer made by merging the batches of a table that wait to be sent. (default 104857600)"`
+	MaxConnections                 int              `toml:"max-connections,omitempty" comment:"Maximum number of connections to accept."`
+	MaxBatchSize                   int              `toml:"max-batch-size,omitempty" comment:"Maximum number of samples to send in a single batch."`
+	MaxSegmentAgeSeconds           int              `toml:"max-segment-age-seconds,omitempty" comment:"Max segment agent in seconds."`
+	MaxSegmentSize                 int64            `toml:"max-segment-size,omitempty" comment:"Maximum segment size in bytes."`
+	MaxSegmentCount                int64            `toml:"max-segment-count,omitempty" comment:"Maximum segment files allowed before signaling back-pressure. Defaults to 10000 when omitted or nonpositive."`
+	MaxDiskUsage                   int64            `toml:"max-disk-usage,omitempty" comment:"Maximum allowed size in bytes of all segments on disk."`
+	MaxTableDiskUsage              int64            `toml:"max-table-disk-usage,omitempty" comment:"Maximum WAL bytes per normalized database/table. Defaults to 10% of max-disk-usage."`
+	MaxTableSegmentCount           int64            `toml:"max-table-segment-count,omitempty" comment:"Maximum active and closed WAL files per table. Defaults to 10% of max-segment-count."`
+	DisableTableLimits             bool             `toml:"disable-table-limits,omitempty" comment:"Disable default table quotas; explicit table-limits still apply."`
+	EnforceTableLimits             bool             `toml:"enforce-table-limits,omitempty" comment:"Reject writes that exceed a table budget. When false (default) budgets are only measured and reported so limits can be sized from real traffic."`
+	TableLimits                    []wal.TableLimit `toml:"table-limits,omitempty" comment:"Overrides for normalized database/table backlog budgets."`
+	WALFlushIntervalMilliSeconds   int              `toml:"wal-flush-interval-ms,omitempty" comment:"Interval to flush the WAL. (default 100)"`
+	MaxTransferConcurrency         int              `toml:"max-transfer-concurrency,omitempty" comment:"Maximum number of concurrent transfers."`
+	TransferMaxIdleConnsPerHost    int              `toml:"transfer-max-idle-conns-per-host,omitempty" comment:"Maximum idle HTTP connections per host for Collector segment transfers to the ingestor. Zero uses the default of 5. The total connection cap per host remains 5, so values above 5 do not retain additional connections."`
+	TransferIdleConnTimeoutSeconds int64            `toml:"transfer-idle-conn-timeout-seconds,omitempty" comment:"Maximum time in seconds to keep an idle HTTP connection for Collector segment transfers to the ingestor. Zero uses the default of 90 seconds."`
+	MaxBatchSegments               int              `toml:"max-batch-segments,omitempty" comment:"Maximum segments of a table sent to the ingestor in one transfer. (default 25)"`
+	TransferBatchSize              int64            `toml:"transfer-batch-size,omitempty" comment:"Size in bytes at which the segments of a table are sent to the ingestor in one transfer. Keep it below the ingestor's max-transfer-size. (default 4194304)"`
+	MaxTransferSize                int64            `toml:"max-transfer-size,omitempty" comment:"Maximum size in bytes of one transfer made by merging the batches of a table that wait to be sent. (default 104857600)"`
 
 	StorageDir  string `toml:"storage-dir,omitempty" comment:"Storage directory for the WAL and log cursors."`
 	EnablePprof bool   `toml:"enable-pprof,omitempty" comment:"Enable pprof endpoints."`
@@ -653,6 +656,17 @@ type LogTransform struct {
 }
 
 func (c *Config) Validate() error {
+	if c.TransferMaxIdleConnsPerHost < 0 {
+		return errors.New("transfer-max-idle-conns-per-host must not be negative")
+	}
+	if c.TransferIdleConnTimeoutSeconds < 0 {
+		return errors.New("transfer-idle-conn-timeout-seconds must not be negative")
+	}
+	maxIdleConnTimeoutSeconds := int64(math.MaxInt64) / int64(time.Second)
+	if c.TransferIdleConnTimeoutSeconds > maxIdleConnTimeoutSeconds {
+		return fmt.Errorf("transfer-idle-conn-timeout-seconds must not exceed %d", maxIdleConnTimeoutSeconds)
+	}
+
 	disk := c.MaxDiskUsage
 	if disk <= 0 {
 		disk = 10 * 1024 * 1024 * 1024

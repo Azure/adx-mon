@@ -110,6 +110,8 @@ func (o *ServiceOpts) replicatorOpts(partitioner cluster.MetricPartitioner, heal
 		TransferLatency:              metrics.CollectorTransferLatency,
 		MaxBatchSegments:             o.MaxBatchSegments,
 		MaxTransferSize:              o.maxTransferSize(),
+		TransferMaxIdleConnsPerHost:  o.TransferMaxIdleConnsPerHost,
+		TransferIdleConnTimeout:      o.TransferIdleConnTimeout,
 	}
 }
 
@@ -211,6 +213,15 @@ type ServiceOpts struct {
 
 	// QueuedReservedWorkersPercent is the percentage of transfer workers reserved for queued batches.
 	QueuedReservedWorkersPercent int
+
+	// TransferMaxIdleConnsPerHost controls the maximum number of idle HTTP connections per host used for segment
+	// transfers to the ingestor. Zero uses the existing default of 5. The total connection cap per host remains 5, so
+	// values above 5 do not retain additional connections.
+	TransferMaxIdleConnsPerHost int
+
+	// TransferIdleConnTimeout is how long an idle HTTP connection used for segment transfers to the ingestor is kept
+	// alive. Zero uses the existing default of 90 seconds.
+	TransferIdleConnTimeout time.Duration
 }
 
 // DefaultMaxDiskUsage is the max disk usage when ServiceOpts.MaxDiskUsage is not set.

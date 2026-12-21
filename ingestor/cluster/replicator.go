@@ -73,6 +73,15 @@ type ReplicatorOpts struct {
 	// MaxBatchSegments defaults to DefaultMaxSegmentCount; a negative value disables merging.
 	MaxBatchSegments int
 	MaxTransferSize  int64
+
+	// TransferMaxIdleConnsPerHost controls the maximum number of idle connections per host used by the transfer client.
+	// Zero uses the existing default of transferConnsPerPeer. The total connection cap per host remains
+	// transferConnsPerPeer, so higher values do not retain additional connections.
+	TransferMaxIdleConnsPerHost int
+
+	// TransferIdleConnTimeout controls how long an idle connection used by the transfer client is kept alive.
+	// Zero uses the existing default of 90 seconds.
+	TransferIdleConnTimeout time.Duration
 }
 
 type SegmentRemover interface {
@@ -118,16 +127,24 @@ func NewReplicator(opts ReplicatorOpts) (Replicator, error) {
 	if opts.MaxTransferConcurrency > 0 {
 		transferConcurrency = opts.MaxTransferConcurrency
 	}
+	maxIdleConnsPerHost := transferConnsPerPeer
+	if opts.TransferMaxIdleConnsPerHost > 0 {
+		maxIdleConnsPerHost = opts.TransferMaxIdleConnsPerHost
+	}
+	idleConnTimeout := 90 * time.Second
+	if opts.TransferIdleConnTimeout > 0 {
+		idleConnTimeout = opts.TransferIdleConnTimeout
+	}
 
 	// Keep every connection to a peer idle when it is not in use so bursts reuse them instead of reconnecting.
 	cli, err := NewClient(ClientOpts{
 		Timeout:               30 * time.Second,
 		InsecureSkipVerify:    opts.InsecureSkipVerify,
 		Close:                 false,
-		MaxIdleConnsPerHost:   transferConnsPerPeer,
+		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
 		MaxConnsPerHost:       transferConnsPerPeer,
 		MaxIdleConns:          transferConcurrency,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       idleConnTimeout,
 		ResponseHeaderTimeout: transferResponseHeaderTimeout,
 		DisableHTTP2:          true,
 		DisableKeepAlives:     false,

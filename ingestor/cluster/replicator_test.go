@@ -15,6 +15,54 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestReplicatorTransferHTTPOptions(t *testing.T) {
+	tests := []struct {
+		name                    string
+		maxIdleConnsPerHost     int
+		idleConnTimeout         time.Duration
+		wantMaxIdleConnsPerHost int
+		wantIdleConnTimeout     time.Duration
+	}{
+		{
+			name:                    "defaults",
+			wantMaxIdleConnsPerHost: transferConnsPerPeer,
+			wantIdleConnTimeout:     90 * time.Second,
+		},
+		{
+			name:                    "configured",
+			maxIdleConnsPerHost:     3,
+			idleConnTimeout:         2 * time.Minute,
+			wantMaxIdleConnsPerHost: 3,
+			wantIdleConnTimeout:     2 * time.Minute,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rep, err := NewReplicator(ReplicatorOpts{
+				MaxTransferConcurrency:      8,
+				TransferMaxIdleConnsPerHost: tt.maxIdleConnsPerHost,
+				TransferIdleConnTimeout:     tt.idleConnTimeout,
+			})
+			require.NoError(t, err)
+
+			r := rep.(*replicator)
+			clientOpts := r.cli.opts
+			transport := r.cli.httpClient.Transport.(*http.Transport)
+			require.Equal(t, tt.wantMaxIdleConnsPerHost, clientOpts.MaxIdleConnsPerHost)
+			require.Equal(t, tt.wantIdleConnTimeout, clientOpts.IdleConnTimeout)
+			require.Equal(t, tt.wantMaxIdleConnsPerHost, transport.MaxIdleConnsPerHost)
+			require.Equal(t, tt.wantIdleConnTimeout, transport.IdleConnTimeout)
+			// These settings configure idle pooling only; active transfer limits remain unchanged.
+			require.Equal(t, transferConnsPerPeer, clientOpts.MaxConnsPerHost)
+			require.Equal(t, 8, clientOpts.MaxIdleConns)
+			require.Equal(t, transferConnsPerPeer, transport.MaxConnsPerHost)
+			require.Equal(t, 8, transport.MaxIdleConns)
+			require.Equal(t, 8, r.transferConcurrency)
+		})
+	}
+}
+
 func TestReplicator_SuccessfulTransfer(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
