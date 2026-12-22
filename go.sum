@@ -42,8 +42,8 @@ github.com/AzureAD/microsoft-authentication-library-for-go v1.10.1 h1:0O6j18nQDo
 github.com/AzureAD/microsoft-authentication-library-for-go v1.10.1/go.mod h1:xdYAf5bjkOpsd3auA8riiJW4vneBubt9caavL7626jQ=
 github.com/ClickHouse/ch-go v0.76.0 h1:3kawObu3q1/1wLBvTrpEUxLnV4x3qgojagUV2uXdATc=
 github.com/ClickHouse/ch-go v0.76.0/go.mod h1:hGCgLFe0i67qX9oVNPBbMACdbogruy/rSrEMcaAddu8=
-github.com/ClickHouse/clickhouse-go/v2 v2.52.0 h1:9KWqAOLCEchM0NYS+zO65nJglrR8DdwsNEzl0FY+Szw=
-github.com/ClickHouse/clickhouse-go/v2 v2.52.0/go.mod h1:OtxyO7m9lEoPc25aUPCFJ8REeke4iNymUBp8dKuTKjo=
+github.com/ClickHouse/clickhouse-go/v2 v2.53.0 h1:GMbQMoHfoLLfB8tMdIXim1SGneEKOVOTEDl2FThK/EE=
+github.com/ClickHouse/clickhouse-go/v2 v2.53.0/go.mod h1:OtxyO7m9lEoPc25aUPCFJ8REeke4iNymUBp8dKuTKjo=
 github.com/Masterminds/semver/v3 v3.4.0 h1:Zog+i5UMtVoCU8oKka5P7i9q9HgrJeGzI9SA1Xbatp0=
 github.com/Masterminds/semver/v3 v3.4.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=
