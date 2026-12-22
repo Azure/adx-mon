@@ -20,8 +20,20 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/clock"
 	clocktesting "k8s.io/utils/clock/testing"
 )
+
+type timerCountingClock struct {
+	*clocktesting.FakeClock
+	timers atomic.Int32
+}
+
+func (c *timerCountingClock) NewTimer(d time.Duration) clock.Timer {
+	t := c.FakeClock.NewTimer(d)
+	c.timers.Add(1)
+	return t
+}
 
 func metricValue(t *testing.T, m prometheus.Metric) float64 {
 	t.Helper()
@@ -374,7 +386,7 @@ func TestFanoutClient_RetriesWithExponentialBackoffJitterAnd5mTTL(t *testing.T) 
 			alert.WithSender(sender),
 			alert.WithConcurrency(1),
 			alert.WithClock(fakeClock),
-			alert.WithMaxItemAge(130*time.Second), // 2x 60s timeouts + 1.5s backoff leaves 8.5s remaining TTL on attempt 3
+			alert.WithMaxItemAge(2*alert.DefaultRequestTimeout+10*time.Second), // 2x request timeouts + 1.5s backoff leaves 8.5s remaining TTL on attempt 3
 			alert.WithJitter(func(base time.Duration) time.Duration { return base }),
 		)
 		require.NoError(t, err)
@@ -389,25 +401,25 @@ func TestFanoutClient_RetriesWithExponentialBackoffJitterAnd5mTTL(t *testing.T) 
 			Source:   "ns/ttl-rule",
 		}))
 
-		// Attempt 1 hangs until 60s per-POST timeout (reqTimer is armed before sender.Create is entered)
+		// Attempt 1 hangs until per-POST timeout (reqTimer is armed before sender.Create is entered)
 		require.Equal(t, int32(1), recvWithTimeout(t, started, "ttl attempt 1"))
 		require.Eventually(t, fakeClock.HasWaiters, 5*time.Second, time.Millisecond)
-		fakeClock.Step(60 * time.Second)
+		fakeClock.Step(alert.DefaultRequestTimeout)
 		waitForRetryTimer(t, fakeClock, epID, beforeRetry+1)
 		fakeClock.Step(500 * time.Millisecond)
 
-		// Attempt 2 hangs until 60s per-POST timeout (t = 120.5s)
+		// Attempt 2 hangs until per-POST timeout
 		require.Equal(t, int32(2), recvWithTimeout(t, started, "ttl attempt 2"))
 		require.Eventually(t, fakeClock.HasWaiters, 5*time.Second, time.Millisecond)
-		fakeClock.Step(60 * time.Second)
+		fakeClock.Step(alert.DefaultRequestTimeout)
 		waitForRetryTimer(t, fakeClock, epID, beforeRetry+2)
 		fakeClock.Step(time.Second)
 
-		// Attempt 3 starts at t = 121.5s with item.deadline at t = 130.0s (8.5s remaining < 60s requestTimeout).
+		// Attempt 3 starts with 8.5s remaining TTL (< DefaultRequestTimeout).
 		require.Equal(t, int32(3), recvWithTimeout(t, started, "ttl attempt 3"))
 		require.Eventually(t, fakeClock.HasWaiters, 5*time.Second, time.Millisecond)
 
-		// At t = 129.5s (< 130s deadline), attempt 3 must still be running.
+		// With 500ms remaining before item.deadline, attempt 3 must still be running.
 		fakeClock.Step(8 * time.Second)
 		select {
 		case <-attempt3Done:
@@ -416,7 +428,7 @@ func TestFanoutClient_RetriesWithExponentialBackoffJitterAnd5mTTL(t *testing.T) 
 		}
 		require.Equal(t, beforeTTL, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonTTLExpired)))
 
-		// Stepping the remaining 500ms to t = 130.0s (item.deadline) cancels attempt 3 immediately without waiting 60s.
+		// Stepping the remaining 500ms to item.deadline cancels attempt 3 immediately without waiting for requestTimeout.
 		fakeClock.Step(500 * time.Millisecond)
 		recvWithTimeout(t, attempt3Done, "ttl attempt 3 cancelled at item.deadline")
 		require.Eventually(t, func() bool {
@@ -872,7 +884,7 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 			return nil
 		})
 
-		// Uses unmodified production defaults: DefaultDrainTimeout=50s, DefaultRequestTimeout=60s, DefaultMaxItemAge=5m.
+		// Uses unmodified production defaults: DefaultDrainTimeout=65s, DefaultRequestTimeout=60s, DefaultMaxItemAge=5m.
 		fc, err := alert.NewFanoutClient(
 			[]string{"http://slow-drain-46s.example:8080"},
 			alert.WithSender(sender),
@@ -898,8 +910,8 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 			closeDone <- fc.Close()
 		}()
 
-		// Wait until Close has armed its 50s drain timer (observable via fc.Closed()),
-		// then advance 46s (< 50s drain budget)
+		// Wait until Close has armed its drain timer (observable via fc.Closed()),
+		// then advance 46s (< DefaultRequestTimeout and < DefaultDrainTimeout).
 		require.Eventually(t, fc.Closed, 5*time.Second, time.Millisecond)
 		fakeClock.Step(46 * time.Second)
 
@@ -910,7 +922,7 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 		}
 		require.False(t, cancelledAt46s.Load(), "in-flight POST must not be cancelled at 46s")
 
-		// Slow receiver responds 201 at t=46s; worker also drains queued-2 within remaining 4s budget
+		// Slow receiver responds 201 at t=46s; worker also drains queued-2 within remaining drain budget.
 		close(releaseReceiver)
 		require.NoError(t, recvWithTimeout(t, closeDone, "46s drain Close completion"))
 
@@ -919,7 +931,58 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 		require.Equal(t, float64(0), metricValue(t, metrics.EndpointQueueDepth.WithLabelValues(epID)))
 	})
 
-	t.Run("an answer whose body is still being read at the 50s deadline counts unless a retry would follow it", func(t *testing.T) {
+	t.Run("in-flight timeout retries and succeeds inside the default drain window", func(t *testing.T) {
+		clk := &timerCountingClock{FakeClock: clocktesting.NewFakeClock(time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC))}
+		firstStarted := make(chan struct{})
+		var attempts atomic.Int32
+		var delivered atomic.Int32
+
+		sender := senderFunc(func(ctx context.Context, _ string, _ alert.Alert) error {
+			if attempts.Add(1) == 1 {
+				close(firstStarted)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			delivered.Add(1)
+			return nil
+		})
+
+		fc, err := alert.NewFanoutClient(
+			[]string{"http://retry-during-drain.example:8080"},
+			alert.WithSender(sender),
+			alert.WithConcurrency(1),
+			alert.WithClock(clk),
+			alert.WithJitter(func(base time.Duration) time.Duration { return base }),
+		)
+		require.NoError(t, err)
+		epID := fc.EndpointIDs()[0]
+		beforeShutdownDrops := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown))
+
+		require.NoError(t, fc.Open(context.Background()))
+		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{Title: "retry-drain", Severity: 2, Source: "ns/retry-drain"}))
+		recvWithTimeout(t, firstStarted, "first attempt started")
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- fc.Close()
+		}()
+		require.Eventually(t, fc.Closed, 5*time.Second, time.Millisecond)
+
+		// DefaultRequestTimeout (60s) fires before DefaultDrainTimeout (65s), so the retry completes cleanly.
+		timersBeforeTimeout := clk.timers.Load()
+		clk.Step(alert.DefaultRequestTimeout)
+		require.Eventually(t, func() bool {
+			return clk.timers.Load() > timersBeforeTimeout
+		}, 5*time.Second, time.Millisecond)
+		clk.Step(alert.DefaultInitialBackoff)
+
+		require.NoError(t, recvWithTimeout(t, closeDone, "drain retry Close completion"))
+		require.Equal(t, int32(2), attempts.Load())
+		require.Equal(t, int32(1), delivered.Load())
+		require.Equal(t, beforeShutdownDrops, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown)))
+	})
+
+	t.Run("an answer whose body is still being read at the drain deadline counts unless a retry would follow it", func(t *testing.T) {
 		unavailable := &alert.StatusError{StatusCode: http.StatusServiceUnavailable}
 		for _, tc := range []struct {
 			earlier503s int
@@ -948,6 +1011,7 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 				return tc.answer
 			})
 			fc, err := alert.NewFanoutClient([]string{"http://slow-body.example:8080"}, alert.WithSender(sender), alert.WithConcurrency(1), alert.WithClock(fakeClock),
+				alert.WithDrainTimeout(20*time.Second),
 				alert.WithJitter(func(base time.Duration) time.Duration { return base }))
 			require.NoError(t, err)
 			epID := fc.EndpointIDs()[0]
@@ -972,8 +1036,8 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 				closeDone <- fc.Close()
 			}()
 			require.Eventually(t, fc.Closed, 5*time.Second, time.Millisecond)
-			fakeClock.Step(50 * time.Second)
-			require.NoError(t, recvWithTimeout(t, closeDone, "50s drain Close completion"))
+			fakeClock.Step(20 * time.Second)
+			require.NoError(t, recvWithTimeout(t, closeDone, "drain Close completion"))
 
 			tc.want.EndpointID = epID
 			require.Len(t, settled, 1)
@@ -1064,6 +1128,7 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 			alert.WithSender(sender),
 			alert.WithConcurrency(1),
 			alert.WithClock(fakeClock),
+			alert.WithDrainTimeout(20*time.Second),
 			alert.WithMaxQueueItems(1),
 		)
 		require.NoError(t, err)
@@ -1083,7 +1148,7 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 		// fills the queue, so a summary queued at the deadline would evict that row.
 		capped := fc.BeginEvaluation(alert.EvalMeta{Namespace: "ns", Name: "hung", OnSettled: onSettled})
 		require.NoError(t, fc.EnqueueEvaluation(context.Background(), capped, alert.Alert{Title: "hung-1", Severity: 2, Source: "ns/hung"}))
-		recvWithTimeout(t, inFlightStarted, "50s hung receiver start")
+		recvWithTimeout(t, inFlightStarted, "hung receiver start")
 		fc.SealEvaluation(capped, true, nil, 1, false)
 		queued := fc.BeginEvaluation(alert.EvalMeta{Namespace: "ns", Name: "hung", OnSettled: onSettled})
 		require.NoError(t, fc.EnqueueEvaluation(context.Background(), queued, alert.Alert{Title: "hung-queued-2", Severity: 2, Source: "ns/hung"}))
@@ -1095,8 +1160,8 @@ func TestFanoutClient_SlowReceiver46sShutdownDrainAnd50sDeadline(t *testing.T) {
 		}()
 
 		require.Eventually(t, fc.Closed, 5*time.Second, time.Millisecond)
-		fakeClock.Step(50 * time.Second)
-		require.NoError(t, recvWithTimeout(t, closeDone, "50s drain Close completion"))
+		fakeClock.Step(20 * time.Second)
+		require.NoError(t, recvWithTimeout(t, closeDone, "drain Close completion"))
 
 		require.Equal(t, beforeShutdownDrops+2, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonShutdown)))
 		require.Equal(t, beforeOverflow, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow)))

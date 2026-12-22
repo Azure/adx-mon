@@ -28,8 +28,9 @@ const (
 	// DefaultRequestTimeout is the default per-POST HTTP timeout.
 	DefaultRequestTimeout = 60 * time.Second
 
-	// DefaultDrainTimeout is the maximum time Close waits for queued and in-flight deliveries to drain.
-	DefaultDrainTimeout = 50 * time.Second
+	// DefaultDrainTimeout is the maximum time Close waits for queued and in-flight deliveries to drain,
+	// kept above DefaultRequestTimeout so an in-flight delivery can finish during shutdown.
+	DefaultDrainTimeout = 65 * time.Second
 
 	// DefaultMaxQueueItems is the maximum number of queued notifications waiting per endpoint. It absorbs
 	// one tick in which every default query slot returns the default row cap (10 x 25 = 250 notifications).
@@ -534,8 +535,13 @@ func (f *FanoutClient) Closed() bool {
 	return closed
 }
 
+// DrainTimeout returns the configured graceful shutdown drain timeout.
+func (f *FanoutClient) DrainTimeout() time.Duration {
+	return f.drainTimeout
+}
+
 // Close stops accepting new notifications and drains queued and in-flight deliveries up to drainTimeout
-// (default 50s) before cancelling remaining workers and recording shutdown drops.
+// (default 65s) before cancelling remaining workers and recording shutdown drops.
 func (f *FanoutClient) Close() error {
 	f.mu.Lock()
 	if f.closeStarted {

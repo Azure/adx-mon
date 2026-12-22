@@ -3,7 +3,10 @@ package operator
 import (
 	context "context"
 	"testing"
+	"time"
 
+	alerterpkg "github.com/Azure/adx-mon/alerter"
+	"github.com/Azure/adx-mon/alerter/alert"
 	adxmonv1 "github.com/Azure/adx-mon/api/v1"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -147,7 +150,9 @@ func TestAlerterReconciler_CreateAlerter(t *testing.T) {
 		Namespace: "default",
 	}, dep))
 	require.NotNil(t, dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
-	require.Equal(t, int64(60), *dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
+	wantGrace := alerterpkg.TerminationGracePeriodSeconds(alert.DefaultDrainTimeout)
+	require.Equal(t, wantGrace, *dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
+	require.Less(t, alerterpkg.ShutdownBudget(alert.DefaultDrainTimeout), time.Duration(*dep.Spec.Template.Spec.TerminationGracePeriodSeconds)*time.Second)
 	require.Equal(t, defaultAlerterImage, dep.Spec.Template.Spec.Containers[0].Image)
 	require.Equal(t, []string{
 		"--alerter-address=http://notifier-a:8080",
@@ -288,7 +293,7 @@ func TestAlerterReconciler_ReconcileUpdatesDeploymentDirectly(t *testing.T) {
 
 	require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "alerter"}, dep))
 	require.NotNil(t, dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
-	require.Equal(t, int64(60), *dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
+	require.Equal(t, alerterpkg.TerminationGracePeriodSeconds(alert.DefaultDrainTimeout), *dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
 	require.Equal(t, "alerter:v2", dep.Spec.Template.Spec.Containers[0].Image)
 	require.Equal(t, []string{
 		"--alerter-address=http://notifier-1:8080",
@@ -316,6 +321,25 @@ func TestAlerterReconciler_ReconcileUpdatesDeploymentDirectly(t *testing.T) {
 		"--concurrency=20",
 		"--kusto-endpoint=StageDB=https://staging.kusto.windows.net",
 	}, dep.Spec.Template.Spec.Containers[0].Args)
+
+	// Custom --drain-timeout on the Deployment is preserved and drives terminationGracePeriodSeconds.
+	dep.Spec.Template.Spec.Containers[0].Args = []string{
+		"--alerter-address=http://notifier-3:8080",
+		"--drain-timeout=90s",
+		"--port=8080",
+		"--concurrency=20",
+		"--kusto-endpoint=StageDB=https://staging.kusto.windows.net",
+	}
+	require.NoError(t, cli.Update(context.Background(), dep))
+
+	res, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	require.False(t, res.IsZero())
+
+	require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "alerter"}, dep))
+	require.Equal(t, alerterpkg.TerminationGracePeriodSeconds(90*time.Second), *dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
+	require.Less(t, alerterpkg.ShutdownBudget(90*time.Second), time.Duration(*dep.Spec.Template.Spec.TerminationGracePeriodSeconds)*time.Second)
+	require.Contains(t, dep.Spec.Template.Spec.Containers[0].Args, "--drain-timeout=90s")
 
 	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, alerter))
 	require.Empty(t, alerter.Spec.AppliedProvisionState)

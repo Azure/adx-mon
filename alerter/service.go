@@ -39,6 +39,10 @@ type AlerterOpts struct {
 	// MaxNotifications is the maximum number of notifications to send per rule.
 	MaxNotifications int
 
+	// DrainTimeout is the maximum time Close waits for queued and in-flight alert notifications to
+	// drain before cancelling remaining workers. Zero uses alert.DefaultDrainTimeout.
+	DrainTimeout time.Duration
+
 	// Managed Identity options
 	MSIID       string
 	MSIResource string
@@ -79,7 +83,32 @@ type Alerter struct {
 
 type KustoClient interface{ Endpoint() string }
 
-var httpShutdownGrace = 5 * time.Second
+const (
+	// DefaultHTTPShutdownGrace is the timeout Close gives the HTTP server to shut down cleanly.
+	DefaultHTTPShutdownGrace = 5 * time.Second
+
+	// ShutdownHeadroom reserves time for stopping query workers, closing background services, and
+	// process exit inside the pod's termination grace period.
+	ShutdownHeadroom = 10 * time.Second
+)
+
+var httpShutdownGrace = DefaultHTTPShutdownGrace
+
+// ShutdownBudget returns the sum of the bounded shutdown deadlines run sequentially in Close:
+// notification drain, delivery-status flush, and HTTP server shutdown.
+func ShutdownBudget(drainTimeout time.Duration) time.Duration {
+	if drainTimeout <= 0 {
+		drainTimeout = alert.DefaultDrainTimeout
+	}
+	return drainTimeout + engine.DeliveryStatusCloseBudget + DefaultHTTPShutdownGrace
+}
+
+// TerminationGracePeriodSeconds returns a Kubernetes pod terminationGracePeriodSeconds that fits
+// ShutdownBudget plus ShutdownHeadroom, rounded up to whole seconds.
+func TerminationGracePeriodSeconds(drainTimeout time.Duration) int64 {
+	total := ShutdownBudget(drainTimeout) + ShutdownHeadroom
+	return int64((total + time.Second - 1) / time.Second)
+}
 
 type lintClientFactory func(opts *AlerterOpts) (engine.Client, error)
 
@@ -139,9 +168,18 @@ func NewService(opts *AlerterOpts) (*Alerter, error) {
 	}
 	workers = max(1, workers)
 
+	drainTimeout := opts.DrainTimeout
+	if drainTimeout == 0 {
+		drainTimeout = alert.DefaultDrainTimeout
+	}
+	if drainTimeout <= alert.DefaultRequestTimeout {
+		return nil, fmt.Errorf("drain timeout must be greater than %s", alert.DefaultRequestTimeout)
+	}
+
 	alertCli, err := alert.NewFanoutClient(
 		addrs,
 		alert.WithTimeout(alert.DefaultRequestTimeout),
+		alert.WithDrainTimeout(drainTimeout),
 		alert.WithConcurrency(workers),
 	)
 	if err != nil {

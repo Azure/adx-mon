@@ -370,9 +370,9 @@ const (
 
 	deliveryStatusWriteTimeout = 10 * time.Second
 
-	// deliveryStatusCloseBudget is the one deadline Close gives every delivery condition still to be
-	// written, so the 50s notification drain and this flush stay inside the 60s termination grace period.
-	deliveryStatusCloseBudget = 5 * time.Second
+	// DeliveryStatusCloseBudget is the one deadline Close gives every delivery condition still to be
+	// written during shutdown.
+	DeliveryStatusCloseBudget = 5 * time.Second
 
 	// maxDeliveryMessageBytes caps the NotificationDelivery condition message.
 	maxDeliveryMessageBytes = 512
@@ -479,7 +479,7 @@ func newDeliveryStatusWriter(ctrlCli client.Client, clk clock.PassiveClock) *del
 		notify:  make(chan struct{}, 1),
 	}
 	w.stop, w.cancelStop = context.WithCancel(context.Background())
-	w.closeBudget = deliveryStatusCloseBudget
+	w.closeBudget = DeliveryStatusCloseBudget
 	w.wg.Add(1)
 	go w.run()
 	return w

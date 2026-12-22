@@ -10,6 +10,7 @@ import (
 	texttemplate "text/template"
 	time "time"
 
+	alerterpkg "github.com/Azure/adx-mon/alerter"
 	"github.com/Azure/adx-mon/alerter/alert"
 	adxmonv1 "github.com/Azure/adx-mon/api/v1"
 	"github.com/Azure/adx-mon/pkg/celutil"
@@ -30,8 +31,7 @@ import (
 )
 
 const (
-	defaultAlerterImage                         = "ghcr.io/azure/adx-mon/alerter:latest"
-	desiredAlerterTerminationGracePeriodSeconds = int64(60)
+	defaultAlerterImage = "ghcr.io/azure/adx-mon/alerter:latest"
 )
 
 //go:embed manifests/crds/alertrules_crd.yaml manifests/alerter.yaml
@@ -180,14 +180,36 @@ func applyDesiredDeploymentSpec(deployment *appsv1.Deployment, alerter *adxmonv1
 		changed = true
 	}
 
+	desiredGrace := alerterpkg.TerminationGracePeriodSeconds(drainTimeoutFromArgs(container.Args))
 	if deployment.Spec.Template.Spec.TerminationGracePeriodSeconds == nil ||
-		*deployment.Spec.Template.Spec.TerminationGracePeriodSeconds != desiredAlerterTerminationGracePeriodSeconds {
-		logger.Infof("Updating terminationGracePeriodSeconds for alerter %s/%s to %d", alerter.Namespace, alerter.Name, desiredAlerterTerminationGracePeriodSeconds)
-		deployment.Spec.Template.Spec.TerminationGracePeriodSeconds = new(desiredAlerterTerminationGracePeriodSeconds)
+		*deployment.Spec.Template.Spec.TerminationGracePeriodSeconds != desiredGrace {
+		logger.Infof("Updating terminationGracePeriodSeconds for alerter %s/%s to %d", alerter.Namespace, alerter.Name, desiredGrace)
+		deployment.Spec.Template.Spec.TerminationGracePeriodSeconds = new(desiredGrace)
 		changed = true
 	}
 
 	return changed
+}
+
+func drainTimeoutFromArgs(args []string) time.Duration {
+	drainTimeout := alert.DefaultDrainTimeout
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		var raw string
+		switch {
+		case strings.HasPrefix(arg, "--drain-timeout="):
+			raw = strings.TrimPrefix(arg, "--drain-timeout=")
+		case arg == "--drain-timeout" && i+1 < len(args):
+			i++
+			raw = args[i]
+		default:
+			continue
+		}
+		if parsed, err := time.ParseDuration(raw); err == nil && parsed > alert.DefaultRequestTimeout {
+			drainTimeout = parsed
+		}
+	}
+	return drainTimeout
 }
 
 func desiredAlerterArgs(currentArgs, alerterEndpoints, kustoEndpoints []string) []string {
@@ -380,11 +402,12 @@ func resolvedNotificationEndpoints(spec adxmonv1.AlerterSpec) ([]string, error) 
 }
 
 type alerterTemplateData struct {
-	Image            string
-	AlerterEndpoints []string
-	KustoEndpoints   []string
-	MSIID            string
-	Namespace        string
+	Image                         string
+	AlerterEndpoints              []string
+	KustoEndpoints                []string
+	TerminationGracePeriodSeconds int64
+	MSIID                         string
+	Namespace                     string
 }
 
 func (r *AlerterReconciler) templateData(ctx context.Context, alerter *adxmonv1.Alerter) (clustersReady bool, data *alerterTemplateData, err error) {
@@ -418,10 +441,11 @@ func (r *AlerterReconciler) templateData(ctx context.Context, alerter *adxmonv1.
 	}
 	slices.Sort(kustoEndpoints)
 	data = &alerterTemplateData{
-		Image:            desiredAlerterImage(alerter),
-		AlerterEndpoints: alerterEndpoints,
-		KustoEndpoints:   kustoEndpoints,
-		Namespace:        alerter.Namespace,
+		Image:                         desiredAlerterImage(alerter),
+		AlerterEndpoints:              alerterEndpoints,
+		KustoEndpoints:                kustoEndpoints,
+		TerminationGracePeriodSeconds: alerterpkg.TerminationGracePeriodSeconds(alert.DefaultDrainTimeout),
+		Namespace:                     alerter.Namespace,
 	}
 	return true, data, nil
 }

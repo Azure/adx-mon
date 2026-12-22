@@ -94,7 +94,7 @@ func TestCloseCleansUpAfterHTTPShutdownTimeout(t *testing.T) {
 }
 
 // TestCloseDrainPersistsDeliveryFailure shuts the whole service down while a webhook takes 46 s to
-// reject a notification. The rejection settles inside the 50 s drain, so the AlertRule ends with
+// reject a notification. The rejection settles inside the drain, so the AlertRule ends with
 // NotificationDelivery DeliveryFailed, and its status, the delivery log and /metrics name the webhook
 // by the same opaque ID without exposing the address or alert content.
 func TestCloseDrainPersistsDeliveryFailure(t *testing.T) {
@@ -183,6 +183,54 @@ func TestCloseDrainPersistsDeliveryFailure(t *testing.T) {
 		require.NotContains(t, scrape.Body.String(), secret)
 	}
 	require.Zero(t, l.alertCli.PendingEvaluations())
+}
+
+func TestShutdownBudgetFitsInsideGracePeriod(t *testing.T) {
+	require.Less(t, alert.DefaultRequestTimeout, alert.DefaultDrainTimeout,
+		"per-request timeout must stay below drain timeout so an in-flight POST can finish during shutdown")
+
+	for _, drain := range []time.Duration{
+		0,
+		alert.DefaultDrainTimeout,
+		15 * time.Second,
+		90 * time.Second,
+		1500 * time.Millisecond,
+	} {
+		effectiveDrain := drain
+		if effectiveDrain <= 0 {
+			effectiveDrain = alert.DefaultDrainTimeout
+		}
+		// Independently sum every sequential bounded phase in Alerter.Close so omitting a phase fails the test.
+		expectedBudget := effectiveDrain + engine.DeliveryStatusCloseBudget + DefaultHTTPShutdownGrace
+		budget := ShutdownBudget(drain)
+		require.Equal(t, expectedBudget, budget)
+
+		grace := time.Duration(TerminationGracePeriodSeconds(drain)) * time.Second
+		require.Less(t, expectedBudget, grace, "shutdown budget (%s) must stay below grace period (%s) for drain=%s", expectedBudget, grace, drain)
+		require.GreaterOrEqual(t, grace-expectedBudget, ShutdownHeadroom,
+			"grace period (%s) must leave at least %s headroom above shutdown budget (%s)", grace, ShutdownHeadroom, expectedBudget)
+	}
+
+	for _, bad := range []time.Duration{-time.Second, 15 * time.Second, alert.DefaultRequestTimeout} {
+		_, err := NewService(&AlerterOpts{
+			Region:         "westus2",
+			AlertAddrs:     []string{"http://webhook.example:8080"},
+			KustoEndpoints: map[string]string{"fakedb": "http://fake.endpoint"},
+			DrainTimeout:   bad,
+		})
+		require.ErrorContains(t, err, "drain timeout must be greater than")
+	}
+
+	svc, err := NewService(&AlerterOpts{
+		Dev:            true,
+		Region:         "westus2",
+		AlertAddrs:     []string{"http://webhook.example:8080"},
+		Concurrency:    1,
+		DrainTimeout:   90 * time.Second,
+		KustoEndpoints: map[string]string{"fakedb": "http://fake.endpoint"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 90*time.Second, svc.alertCli.DrainTimeout())
 }
 
 type webhookFunc func(ctx context.Context, endpoint string, a alert.Alert) error

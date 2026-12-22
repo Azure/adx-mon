@@ -146,7 +146,7 @@ spec:
       restartPolicy: Always
       serviceAccount: alerter
       serviceAccountName: alerter
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: {{ .TerminationGracePeriodSeconds }}
       tolerations:
       - effect: NoSchedule
         key: agentpool

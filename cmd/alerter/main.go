@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/urfave/cli/v2" // imports as package "cli"
 	"k8s.io/client-go/dynamic"
@@ -46,6 +47,13 @@ func validateAlertAddrs(addrs []string) error {
 	return nil
 }
 
+func validateDrainTimeout(d time.Duration) error {
+	if d <= alert.DefaultRequestTimeout {
+		return fmt.Errorf("--drain-timeout must be greater than %s", alert.DefaultRequestTimeout)
+	}
+	return nil
+}
+
 func (f *repeatedStringFlag) String() string {
 	if f == nil || len(f.values) == 0 {
 		return ""
@@ -80,6 +88,7 @@ func newApp(action cli.ActionFunc) *cli.App {
 			},
 			&cli.IntFlag{Name: "concurrency", Value: 10, Usage: "Number of concurrent queries to run"},
 			&cli.IntFlag{Name: "max-notifications", Value: 25, Usage: "Maximum number of notifications to send per rule"},
+			&cli.DurationFlag{Name: "drain-timeout", Value: alert.DefaultDrainTimeout, Usage: "Maximum time to drain queued and in-flight alert notifications on shutdown"},
 			&cli.StringSliceFlag{Name: "tag", Usage: "Tag in the format of <key>=<value> that applies to execution context"},
 			&cli.BoolFlag{Name: "enable-pprof", Usage: "Enable pprof endpoints."},
 		},
@@ -114,6 +123,10 @@ func realMain(ctx *cli.Context) error {
 
 	alertAddrs := alertAddrsFromContext(ctx)
 	if err := validateAlertAddrs(alertAddrs); err != nil {
+		return err
+	}
+	drainTimeout := ctx.Duration("drain-timeout")
+	if err := validateDrainTimeout(drainTimeout); err != nil {
 		return err
 	}
 
@@ -166,6 +179,7 @@ func realMain(ctx *cli.Context) error {
 		AlertAddrs:       alertAddrs,
 		Concurrency:      ctx.Int("concurrency"),
 		MaxNotifications: ctx.Int("max-notifications"),
+		DrainTimeout:     drainTimeout,
 		MSIID:            ctx.String("auth-msi-id"),
 		KustoToken:       ctx.String("auth-token"),
 		Tags:             tags,
