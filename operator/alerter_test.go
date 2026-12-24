@@ -38,19 +38,24 @@ func TestAlerterReconciler_IsReady(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "alerter",
 			Namespace:       "default",
+			Generation:      2,
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(alerter, adxmonv1.GroupVersion.WithKind("Alerter"))},
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: new(int32(2)),
 		},
 		Status: appsv1.DeploymentStatus{
-			ReadyReplicas: 2,
+			ObservedGeneration: 2,
+			Replicas:           2,
+			UpdatedReplicas:    2,
+			ReadyReplicas:      2,
+			AvailableReplicas:  2,
 		},
 	}
 
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&adxmonv1.Alerter{}).
+		WithStatusSubresource(&adxmonv1.Alerter{}, &appsv1.Deployment{}).
 		Build()
 	require.NoError(t, client.Create(context.Background(), alerter))
 	require.NoError(t, client.Create(context.Background(), dep))
@@ -60,6 +65,20 @@ func TestAlerterReconciler_IsReady(t *testing.T) {
 	result, err := r.IsReady(context.Background(), alerter)
 	require.NoError(t, err)
 	require.True(t, result.IsZero())
+
+	// Not ready during rollout when old pods are ReadyReplicas==2 but ObservedGeneration/UpdatedReplicas lag or old replicas remain
+	for _, st := range []appsv1.DeploymentStatus{
+		{ObservedGeneration: 1, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2},
+		{ObservedGeneration: 2, Replicas: 3, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2},
+		{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 1, ReadyReplicas: 2, AvailableReplicas: 2},
+		{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 1},
+	} {
+		dep.Status = st
+		require.NoError(t, client.Status().Update(context.Background(), dep))
+		result, err = r.IsReady(context.Background(), alerter)
+		require.NoError(t, err)
+		require.False(t, result.IsZero(), "deployment must not be marked Ready for status %+v", st)
+	}
 
 	// Not ready case
 	dep.Spec.Replicas = new(int32(3))
@@ -253,9 +272,21 @@ func TestAlerterReconciler_ReconcileUpdatesDeploymentDirectly(t *testing.T) {
 		"--concurrency=20",
 		"--kusto-endpoint=ProdDB=https://prod.kusto.windows.net",
 	}
-	dep.Status.ReadyReplicas = *dep.Spec.Replicas
+	dep.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: dep.Generation,
+		Replicas:           *dep.Spec.Replicas,
+		UpdatedReplicas:    *dep.Spec.Replicas,
+		ReadyReplicas:      *dep.Spec.Replicas,
+		AvailableReplicas:  *dep.Spec.Replicas,
+	}
 	require.NoError(t, cli.Update(context.Background(), dep))
-	dep.Status.ReadyReplicas = *dep.Spec.Replicas
+	dep.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: dep.Generation,
+		Replicas:           *dep.Spec.Replicas,
+		UpdatedReplicas:    *dep.Spec.Replicas,
+		ReadyReplicas:      *dep.Spec.Replicas,
+		AvailableReplicas:  *dep.Spec.Replicas,
+	}
 	require.NoError(t, cli.Status().Update(context.Background(), dep))
 
 	// Reconcile transitions condition to Ready with zero Deployment update and no AppliedProvisionState
@@ -743,4 +774,44 @@ func TestAlerterReconciler_RejectsIncompleteOrAmbiguousKustoMappings(t *testing.
 			require.Equal(t, workingArgs, got.Spec.Template.Spec.Containers[0].Args, "working Deployment must not be overwritten")
 		})
 	}
+}
+
+func TestAlerterReconciler_ScopesClusterListToAlerterNamespace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, adxmonv1.AddToScheme(scheme))
+
+	readyCond := []metav1.Condition{{Type: adxmonv1.ADXClusterConditionOwner, Status: metav1.ConditionTrue}}
+	sameNsCluster := &adxmonv1.ADXCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-cluster", Namespace: "default", Labels: map[string]string{"env": "prod"}},
+		Spec: adxmonv1.ADXClusterSpec{
+			Endpoint:  "https://prod.kusto.windows.net",
+			Databases: []adxmonv1.ADXClusterDatabaseSpec{{DatabaseName: "Metrics", TelemetryType: adxmonv1.DatabaseTelemetryMetrics}},
+		},
+		Status: adxmonv1.ADXClusterStatus{Conditions: readyCond},
+	}
+	otherNsCluster := &adxmonv1.ADXCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "foreign-cluster", Namespace: "other-ns", Labels: map[string]string{"env": "prod"}},
+		Spec: adxmonv1.ADXClusterSpec{
+			Endpoint:  "https://foreign.kusto.windows.net",
+			Databases: []adxmonv1.ADXClusterDatabaseSpec{{DatabaseName: "Metrics", TelemetryType: adxmonv1.DatabaseTelemetryMetrics}},
+		},
+		Status: adxmonv1.ADXClusterStatus{Conditions: readyCond},
+	}
+	alerter := &adxmonv1.Alerter{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-alerter", Namespace: "default", UID: "alerter-uid", Generation: 1},
+		Spec: adxmonv1.AlerterSpec{
+			Image:                 "alerter:v1",
+			NotificationEndpoints: []string{"https://hook.example"},
+			ADXClusterSelector:    &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+		},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sameNsCluster, otherNsCluster, alerter).WithStatusSubresource(alerter).Build()
+	r := &AlerterReconciler{Client: cli, Scheme: scheme}
+
+	ready, data, err := r.templateData(t.Context(), alerter)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, []string{"Metrics=https://prod.kusto.windows.net"}, data.KustoEndpoints)
 }

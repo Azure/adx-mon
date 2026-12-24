@@ -267,7 +267,12 @@ func (r *AlerterReconciler) IsReady(ctx context.Context, alerter *adxmonv1.Alert
 		}
 		return ctrl.Result{}, err
 	}
-	if deploy.Spec.Replicas != nil && deploy.Status.ReadyReplicas == *deploy.Spec.Replicas {
+	if deploy.Spec.Replicas != nil &&
+		deploy.Status.ObservedGeneration >= deploy.Generation &&
+		deploy.Status.Replicas == *deploy.Spec.Replicas &&
+		deploy.Status.UpdatedReplicas == *deploy.Spec.Replicas &&
+		deploy.Status.ReadyReplicas == *deploy.Spec.Replicas &&
+		deploy.Status.AvailableReplicas == *deploy.Spec.Replicas {
 		if err := r.setCondition(ctx, alerter, "Ready", "Alerter deployment is ready", metav1.ConditionTrue); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -448,7 +453,7 @@ func (r *AlerterReconciler) templateData(ctx context.Context, alerter *adxmonv1.
 		return false, nil, fmt.Errorf("failed to convert label selector: %w", err)
 	}
 	var adxClusterList adxmonv1.ADXClusterList
-	listOpts := []client.ListOption{}
+	listOpts := []client.ListOption{client.InNamespace(alerter.Namespace)}
 	if alerter.Spec.ADXClusterSelector != nil {
 		listOpts = append(listOpts, client.MatchingLabelsSelector{Selector: selector})
 	}
