@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,7 @@ type AlerterOpts struct {
 	KustoEndpoints map[string]string
 	Region         string
 	AlertAddr      string
+	AlertAddrs     []string
 	Cloud          string
 	Port           int
 	Concurrency    int
@@ -36,6 +38,10 @@ type AlerterOpts struct {
 
 	// MaxNotifications is the maximum number of notifications to send per rule.
 	MaxNotifications int
+
+	// DrainTimeout is the maximum time Close waits for queued and in-flight alert notifications to
+	// drain before cancelling remaining workers. Zero uses alert.DefaultDrainTimeout.
+	DrainTimeout time.Duration
 
 	// Managed Identity options
 	MSIID       string
@@ -56,7 +62,7 @@ type ruleStore interface {
 
 type Alerter struct {
 	clients  map[string]KustoClient
-	alertCli *alert.Client
+	alertCli *alert.FanoutClient
 	opts     *AlerterOpts
 
 	wg         sync.WaitGroup
@@ -77,7 +83,32 @@ type Alerter struct {
 
 type KustoClient interface{ Endpoint() string }
 
-var httpShutdownGrace = 5 * time.Second
+const (
+	// DefaultHTTPShutdownGrace is the timeout Close gives the HTTP server to shut down cleanly.
+	DefaultHTTPShutdownGrace = 5 * time.Second
+
+	// ShutdownHeadroom reserves time for stopping query workers, closing background services, and
+	// process exit inside the pod's termination grace period.
+	ShutdownHeadroom = 10 * time.Second
+)
+
+var httpShutdownGrace = DefaultHTTPShutdownGrace
+
+// ShutdownBudget returns the sum of the bounded shutdown deadlines run sequentially in Close:
+// notification drain, delivery-status flush, and HTTP server shutdown.
+func ShutdownBudget(drainTimeout time.Duration) time.Duration {
+	if drainTimeout <= 0 {
+		drainTimeout = alert.DefaultDrainTimeout
+	}
+	return drainTimeout + engine.DeliveryStatusCloseBudget + DefaultHTTPShutdownGrace
+}
+
+// TerminationGracePeriodSeconds returns a Kubernetes pod terminationGracePeriodSeconds that fits
+// ShutdownBudget plus ShutdownHeadroom, rounded up to whole seconds.
+func TerminationGracePeriodSeconds(drainTimeout time.Duration) int64 {
+	total := ShutdownBudget(drainTimeout) + ShutdownHeadroom
+	return int64((total + time.Second - 1) / time.Second)
+}
 
 type lintClientFactory func(opts *AlerterOpts) (engine.Client, error)
 
@@ -120,13 +151,37 @@ func NewService(opts *AlerterOpts) (*Alerter, error) {
 		ruleStore.Register(fakeRule)
 	}
 
-	if opts.AlertAddr == "" {
+	addrs, useFakeHandler, err := resolveAlertAddrs(opts)
+	if err != nil {
+		return nil, err
+	}
+	if useFakeHandler {
 		logger.Warnf("No alert address provided, using fake alert handler")
 		l.alertHandler = fakeAlertHandler()
 		opts.AlertAddr = fmt.Sprintf("http://localhost:%d", opts.Port)
+		addrs = []string{opts.AlertAddr}
 	}
 
-	alertCli, err := alert.NewClient(time.Minute)
+	workers := opts.Concurrency
+	if workers == 0 {
+		workers = alert.DefaultWorkersPerEndpoint
+	}
+	workers = max(1, workers)
+
+	drainTimeout := opts.DrainTimeout
+	if drainTimeout == 0 {
+		drainTimeout = alert.DefaultDrainTimeout
+	}
+	if drainTimeout <= alert.DefaultRequestTimeout {
+		return nil, fmt.Errorf("drain timeout must be greater than %s", alert.DefaultRequestTimeout)
+	}
+
+	alertCli, err := alert.NewFanoutClient(
+		addrs,
+		alert.WithTimeout(alert.DefaultRequestTimeout),
+		alert.WithDrainTimeout(drainTimeout),
+		alert.WithConcurrency(workers),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create alert client: %w", err)
 	}
@@ -219,8 +274,12 @@ func (l *Alerter) Open(ctx context.Context) error {
 	if err := l.metrics.Open(ctx); err != nil {
 		return fmt.Errorf("failed to open metrics service: %w", err)
 	}
+	if err := l.alertCli.Open(context.Background()); err != nil {
+		return fmt.Errorf("failed to open alert client: %w", err)
+	}
 
-	if err := l.executor.Open(ctx); err != nil {
+	if err := l.executor.Open(l.ctx); err != nil {
+		_ = l.alertCli.Close()
 		return fmt.Errorf("failed to open executor: %w", err)
 	}
 
@@ -274,11 +333,22 @@ func (l *Alerter) httpMux() *http.ServeMux {
 }
 
 func (l *Alerter) Close() error {
-	l.closeFn()
+	if l.closeFn != nil {
+		l.closeFn()
+	}
 	var errs []error
 
+	if err := l.executor.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("failed to close executor: %w", err))
+	}
+	if err := l.alertCli.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("failed to close alert client: %w", err))
+	}
+	// Only after the drain above, so delivery outcomes that settled during it can still reach AlertRule status.
+	l.executor.CloseDeliveryStatus()
+
 	// Shut down the HTTP server so the listener stops accepting connections and
-	// the bound port is released before the other components are torn down.
+	// the bound port is released before the remaining components are torn down.
 	if l.httpServer != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
 		if err := l.httpServer.Shutdown(shutdownCtx); err != nil {
@@ -290,13 +360,9 @@ func (l *Alerter) Close() error {
 		cancel()
 	}
 
-	if err := l.executor.Close(); err != nil {
-		errs = append(errs, fmt.Errorf("failed to close executor: %w", err))
-	}
 	if err := l.metrics.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("failed to close metrics service: %w", err))
 	}
-
 	if err := l.ruleStore.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("failed to close rule store: %w", err))
 	}
@@ -304,4 +370,31 @@ func (l *Alerter) Close() error {
 	// Wait for the listener and health-check ticker goroutines to finish.
 	l.goroutines.Wait()
 	return errors.Join(errs...)
+}
+
+func resolveAlertAddrs(opts *AlerterOpts) ([]string, bool, error) {
+	if len(opts.AlertAddrs) == 0 && opts.AlertAddr == "" {
+		return nil, true, nil
+	}
+
+	raw := make([]string, 0, len(opts.AlertAddrs)+1)
+	raw = append(raw, opts.AlertAddrs...)
+	if opts.AlertAddr != "" {
+		raw = append(raw, opts.AlertAddr)
+	}
+
+	seen := make(map[string]struct{}, len(raw))
+	deduped := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		ep, err := alert.ParseBaseEndpoint(entry)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid alerter-address: %w", err)
+		}
+		if _, exists := seen[ep.URL]; exists {
+			continue
+		}
+		seen[ep.URL] = struct{}{}
+		deduped = append(deduped, strings.TrimSpace(entry))
+	}
+	return deduped, false, nil
 }
