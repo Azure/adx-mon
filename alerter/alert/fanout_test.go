@@ -650,6 +650,90 @@ func TestFanoutClient_AlertSizeCeiling(t *testing.T) {
 	require.Equal(t, float64(1), metricValue(t, metrics.NotificationUnhealthy.WithLabelValues("ns", "over-ceiling")))
 }
 
+func TestFanoutClient_FullQueueRejectsGeneratedNoticesWithoutCascadingEviction(t *testing.T) {
+	blockerStarted := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+	releaseBlockerOnce := sync.OnceFunc(func() { close(releaseBlocker) })
+	defer releaseBlockerOnce()
+
+	var mu sync.Mutex
+	var delivered []string
+	sender := senderFunc(func(_ context.Context, _ string, a alert.Alert) error {
+		if a.Title == "blocker" {
+			close(blockerStarted)
+			<-releaseBlocker
+			return nil
+		}
+		mu.Lock()
+		delivered = append(delivered, a.Title)
+		mu.Unlock()
+		return nil
+	})
+
+	fc, err := alert.NewFanoutClient(
+		[]string{"http://full-queue-notice.example:8080"},
+		alert.WithSender(sender),
+		alert.WithConcurrency(1),
+		alert.WithMaxQueueItems(3),
+	)
+	require.NoError(t, err)
+	epID := fc.EndpointIDs()[0]
+	beforeOverflow := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow))
+
+	require.NoError(t, fc.Open(t.Context()))
+	defer func() {
+		releaseBlockerOnce()
+		_ = fc.Close()
+	}()
+
+	require.NoError(t, fc.Create(t.Context(), "", alert.Alert{Title: "blocker", Severity: 1, Source: "ns/blocker"}))
+	recvWithTimeout(t, blockerStarted, "blocker started")
+
+	var settledMu sync.Mutex
+	settledByEval := make(map[uint64]alert.EvalDeliverySummary)
+	onSettled := func(s alert.EvalDeliverySummary) {
+		settledMu.Lock()
+		settledByEval[s.EvalID] = s
+		settledMu.Unlock()
+	}
+
+	// Fill all 3 queue slots with sealed row-capped evaluations that owe a summary when their row finishes/evicts.
+	evalIDs := make([]uint64, 3)
+	for i := range evalIDs {
+		title := fmt.Sprintf("queued-%d", i+1)
+		id := fc.BeginEvaluation(alert.EvalMeta{Namespace: "ns", Name: title, OnSettled: onSettled})
+		evalIDs[i] = id
+		require.NoError(t, fc.EnqueueEvaluation(t.Context(), id, alert.Alert{Title: title, Severity: 2, Source: "ns/" + title}))
+		fc.SealEvaluation(id, true, []alert.SuppressedAlert{{Title: "extra", Severity: 2}}, 1, false)
+	}
+
+	// Enqueueing one new alert evicts queued-1. Its generated summary must be rejected on the full queue
+	// rather than cascading to evict queued-2, queued-3, and the newly accepted alert.
+	require.NoError(t, fc.Create(t.Context(), "", alert.Alert{Title: "new-alert", Severity: 2, Source: "ns/new"}))
+	require.Equal(t, beforeOverflow+2, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonOverflow)),
+		"evicted row and its rejected summary both count as overflow")
+
+	releaseBlockerOnce()
+	require.NoError(t, fc.Close())
+
+	require.Equal(t, []string{
+		"queued-2",
+		"queued-3",
+		"new-alert",
+		"Alert ns/queued-2 has too many notifications in ",
+		"Alert ns/queued-3 has too many notifications in ",
+	}, delivered,
+		"surviving rows and the newly accepted alert must not be evicted by cascading summaries; only queued-1's summary was rejected on the full queue")
+
+	settledMu.Lock()
+	defer settledMu.Unlock()
+	require.Len(t, settledByEval, 3)
+	require.Equal(t, alert.DropReasonOverflow, settledByEval[evalIDs[0]].Endpoints[0].FailureReason)
+	require.Empty(t, settledByEval[evalIDs[1]].Endpoints[0].FailureReason)
+	require.Empty(t, settledByEval[evalIDs[2]].Endpoints[0].FailureReason)
+	require.Zero(t, fc.PendingEvaluations())
+}
+
 // TestFanoutClient_EvaluationSettlement checks the delivery outcome each endpoint reports for one
 // evaluation, that OnSettled runs exactly once after every endpoint settled, and that no evaluation
 // stays pending.

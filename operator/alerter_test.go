@@ -387,10 +387,24 @@ func TestAlerterReconciler_RejectsForeignDeployment(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, adxmonv1.AddToScheme(scheme))
+	cluster := &adxmonv1.ADXCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-cluster", Namespace: "default", Labels: map[string]string{"env": "prod"}},
+		Spec: adxmonv1.ADXClusterSpec{
+			Endpoint:  "https://prod.kusto.windows.net",
+			Databases: []adxmonv1.ADXClusterDatabaseSpec{{DatabaseName: "Metrics", TelemetryType: adxmonv1.DatabaseTelemetryMetrics}},
+		},
+		Status: adxmonv1.ADXClusterStatus{
+			Conditions: []metav1.Condition{{Type: adxmonv1.ADXClusterConditionOwner, Status: metav1.ConditionTrue}},
+		},
+	}
 	owner := &adxmonv1.Alerter{ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: "default", UID: "first-uid"}}
 	other := &adxmonv1.Alerter{
 		ObjectMeta: metav1.ObjectMeta{Name: "second", Namespace: "default", UID: "second-uid"},
-		Spec:       adxmonv1.AlerterSpec{Image: "other", NotificationEndpoint: "https://other.example"},
+		Spec: adxmonv1.AlerterSpec{
+			Image:                "other",
+			NotificationEndpoint: "https://other.example",
+			ADXClusterSelector:   &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+		},
 	}
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -398,8 +412,8 @@ func TestAlerterReconciler_RejectsForeignDeployment(t *testing.T) {
 			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, adxmonv1.GroupVersion.WithKind("Alerter"))},
 		},
 	}
-	dep.Spec.Template.Spec.Containers = []corev1.Container{{Image: "original", Args: []string{"--alerter-address=https://original.example"}}}
-	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(other, dep).WithStatusSubresource(other).Build()
+	dep.Spec.Template.Spec.Containers = []corev1.Container{{Name: "alerter", Image: "original", Args: []string{"--alerter-address=https://original.example"}}}
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, other, dep).WithStatusSubresource(other).Build()
 	r := &AlerterReconciler{Client: cli, Scheme: scheme}
 
 	_, err := r.CreateAlerter(t.Context(), other)
@@ -476,7 +490,7 @@ func TestAlerterReconciler_RejectsConflictingNotificationEndpoints(t *testing.T)
 					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(alerter, adxmonv1.GroupVersion.WithKind("Alerter"))},
 				},
 			}
-			dep.Spec.Template.Spec.Containers = []corev1.Container{{Image: "alerter:v1", Args: workingArgs}}
+			dep.Spec.Template.Spec.Containers = []corev1.Container{{Name: "alerter", Image: "alerter:v1", Args: workingArgs}}
 
 			cli := fake.NewClientBuilder().
 				WithScheme(scheme).
@@ -757,7 +771,7 @@ func TestAlerterReconciler_RejectsIncompleteOrAmbiguousKustoMappings(t *testing.
 					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(alerter, adxmonv1.GroupVersion.WithKind("Alerter"))},
 				},
 			}
-			dep.Spec.Template.Spec.Containers = []corev1.Container{{Image: "alerter:v1", Args: workingArgs}}
+			dep.Spec.Template.Spec.Containers = []corev1.Container{{Name: "alerter", Image: "alerter:v1", Args: workingArgs}}
 
 			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(alerter, dep).WithStatusSubresource(alerter)
 			for _, c := range tc.clusters {
@@ -814,4 +828,109 @@ func TestAlerterReconciler_ScopesClusterListToAlerterNamespace(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Equal(t, []string{"Metrics=https://prod.kusto.windows.net"}, data.KustoEndpoints)
+}
+
+func TestAlerterReconciler_SelectsAlerterContainerByName(t *testing.T) {
+	dep := &appsv1.Deployment{}
+	dep.Spec.Template.Spec.Containers = []corev1.Container{
+		{Name: "sidecar", Image: "sidecar:v1", Args: []string{"--sidecar-flag"}},
+		{Name: "alerter", Image: "alerter:v1", Args: []string{"--alerter-address=https://old.example", "--port=8080"}},
+	}
+	alerter := &adxmonv1.Alerter{ObjectMeta: metav1.ObjectMeta{Name: "test-alerter", Namespace: "default"}}
+	data := &alerterTemplateData{
+		Image:            "alerter:v2",
+		AlerterEndpoints: []string{"https://new.example"},
+		KustoEndpoints:   []string{"Metrics=https://prod.kusto.windows.net"},
+	}
+
+	changed, err := applyDesiredDeploymentSpec(dep, alerter, data)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, "sidecar:v1", dep.Spec.Template.Spec.Containers[0].Image)
+	require.Equal(t, []string{"--sidecar-flag"}, dep.Spec.Template.Spec.Containers[0].Args)
+	require.Equal(t, "alerter:v2", dep.Spec.Template.Spec.Containers[1].Image)
+	require.Equal(t, []string{
+		"--alerter-address=https://new.example",
+		"--port=8080",
+		"--kusto-endpoint=Metrics=https://prod.kusto.windows.net",
+	}, dep.Spec.Template.Spec.Containers[1].Args)
+
+	missing := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "alerter", Namespace: "default"}}
+	missing.Spec.Template.Spec.Containers = []corev1.Container{{Name: "renamed", Image: "alerter:v1"}}
+	changed, err = applyDesiredDeploymentSpec(missing, alerter, data)
+	require.ErrorContains(t, err, `has no "alerter" container`)
+	require.False(t, changed)
+}
+
+func TestAlerterReconciler_EmptyClusterSelectionIsNotReady(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, adxmonv1.AddToScheme(scheme))
+
+	alerter := &adxmonv1.Alerter{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-alerter", Namespace: "default", UID: "alerter-uid", Generation: 1},
+		Spec: adxmonv1.AlerterSpec{
+			Image:                 "alerter:v1",
+			NotificationEndpoints: []string{"https://hook.example"},
+			ADXClusterSelector:    &metav1.LabelSelector{MatchLabels: map[string]string{"env": "missing"}},
+		},
+		Status: adxmonv1.AlerterStatus{
+			Conditions: []metav1.Condition{{
+				Type:               adxmonv1.AlerterConditionOwner,
+				Status:             metav1.ConditionTrue,
+				Reason:             "WaitForReady",
+				ObservedGeneration: 1,
+			}},
+		},
+	}
+	workingArgs := []string{
+		"--alerter-address=https://hook.example",
+		"--port=8080",
+		"--kusto-endpoint=ProdDB=https://prod.kusto.windows.net",
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "alerter",
+			Namespace:       "default",
+			Generation:      1,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(alerter, adxmonv1.GroupVersion.WithKind("Alerter"))},
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: new(int32(1))},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			ReadyReplicas:      1,
+			AvailableReplicas:  1,
+		},
+	}
+	dep.Spec.Template.Spec.Containers = []corev1.Container{{Name: "alerter", Image: "alerter:v1", Args: workingArgs}}
+
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(alerter, dep).WithStatusSubresource(alerter, dep).Build()
+	r := &AlerterReconciler{Client: cli, Scheme: scheme}
+
+	res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "prod-alerter"}})
+	require.NoError(t, err)
+	require.False(t, res.IsZero())
+
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "prod-alerter"}, alerter))
+	cond := meta.FindStatusCondition(alerter.Status.Conditions, adxmonv1.AlerterConditionOwner)
+	require.NotNil(t, cond)
+	require.Equal(t, metav1.ConditionUnknown, cond.Status)
+	require.Equal(t, "NotReady", cond.Reason)
+	firstTransition := cond.LastTransitionTime
+
+	// Subsequent reconcile while still NotReady must stay idempotent without installing CRDs or flipping condition.
+	res, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "prod-alerter"}})
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Minute, res.RequeueAfter)
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "prod-alerter"}, alerter))
+	cond = meta.FindStatusCondition(alerter.Status.Conditions, adxmonv1.AlerterConditionOwner)
+	require.NotNil(t, cond)
+	require.Equal(t, "NotReady", cond.Reason)
+	require.Equal(t, firstTransition, cond.LastTransitionTime)
+
+	var got appsv1.Deployment
+	require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "alerter"}, &got))
+	require.Equal(t, workingArgs, got.Spec.Template.Spec.Containers[0].Args)
 }

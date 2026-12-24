@@ -16,6 +16,7 @@ import (
 	"github.com/Azure/adx-mon/pkg/celutil"
 	"github.com/Azure/adx-mon/pkg/logger"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -147,7 +148,11 @@ func (r *AlerterReconciler) reconcileDeployment(ctx context.Context, alerter *ad
 		return true, true, nil
 	}
 
-	if !applyDesiredDeploymentSpec(&deployment, alerter, data) {
+	changed, err := applyDesiredDeploymentSpec(&deployment, alerter, data)
+	if err != nil {
+		return false, true, err
+	}
+	if !changed {
 		return false, true, nil
 	}
 
@@ -160,13 +165,22 @@ func (r *AlerterReconciler) reconcileDeployment(ctx context.Context, alerter *ad
 	return true, true, nil
 }
 
-func applyDesiredDeploymentSpec(deployment *appsv1.Deployment, alerter *adxmonv1.Alerter, data *alerterTemplateData) bool {
-	if len(deployment.Spec.Template.Spec.Containers) == 0 {
-		return false
+func findAlerterContainer(deployment *appsv1.Deployment) *corev1.Container {
+	for i := range deployment.Spec.Template.Spec.Containers {
+		if deployment.Spec.Template.Spec.Containers[i].Name == "alerter" {
+			return &deployment.Spec.Template.Spec.Containers[i]
+		}
+	}
+	return nil
+}
+
+func applyDesiredDeploymentSpec(deployment *appsv1.Deployment, alerter *adxmonv1.Alerter, data *alerterTemplateData) (bool, error) {
+	container := findAlerterContainer(deployment)
+	if container == nil {
+		return false, fmt.Errorf("Deployment %s/%s has no %q container", deployment.Namespace, deployment.Name, "alerter")
 	}
 
 	var changed bool
-	container := &deployment.Spec.Template.Spec.Containers[0]
 	if container.Image != data.Image {
 		logger.Infof("Updating image for alerter %s/%s from %s to %s", alerter.Namespace, alerter.Name, container.Image, data.Image)
 		container.Image = data.Image
@@ -188,7 +202,7 @@ func applyDesiredDeploymentSpec(deployment *appsv1.Deployment, alerter *adxmonv1
 		changed = true
 	}
 
-	return changed
+	return changed, nil
 }
 
 func drainTimeoutFromArgs(args []string) time.Duration {
@@ -287,6 +301,15 @@ func (r *AlerterReconciler) CreateAlerter(ctx context.Context, alerter *adxmonv1
 		return ctrl.Result{}, nil
 	}
 
+	ready, data, err := r.templateData(ctx, alerter)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to get template data: %w", err)
+	}
+	if !ready {
+		_ = r.setCondition(ctx, alerter, "NotReady", "ADXCluster not ready", metav1.ConditionUnknown)
+		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+	}
+
 	if err := r.installAlertRuleCRD(ctx); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to install AlertRule CRD: %w", err)
 	}
@@ -303,15 +326,6 @@ func (r *AlerterReconciler) CreateAlerter(ctx context.Context, alerter *adxmonv1
 	if err != nil {
 		_ = r.setCondition(ctx, alerter, "TemplateError", "Failed to parse alerter template", metav1.ConditionFalse)
 		return ctrl.Result{}, nil
-	}
-
-	ready, data, err := r.templateData(ctx, alerter)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to get template data: %w", err)
-	}
-	if !ready {
-		_ = r.setCondition(ctx, alerter, "NotReady", "ADXCluster not ready", metav1.ConditionUnknown)
-		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 	}
 
 	var rendered bytes.Buffer
@@ -349,7 +363,11 @@ func (r *AlerterReconciler) CreateAlerter(ctx context.Context, alerter *adxmonv1
 				if err := r.getDeployment(ctx, alerter, &existingDeploy); err != nil {
 					return ctrl.Result{}, fmt.Errorf("failed to get existing Deployment alerter: %w", err)
 				}
-				if applyDesiredDeploymentSpec(&existingDeploy, alerter, data) {
+				changed, err := applyDesiredDeploymentSpec(&existingDeploy, alerter, data)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				if changed {
 					if err := r.Update(ctx, &existingDeploy); err != nil {
 						return ctrl.Result{}, fmt.Errorf("failed to update Deployment alerter: %w", err)
 					}
@@ -459,6 +477,9 @@ func (r *AlerterReconciler) templateData(ctx context.Context, alerter *adxmonv1.
 	}
 	if err := r.Client.List(ctx, &adxClusterList, listOpts...); err != nil {
 		return false, nil, fmt.Errorf("failed to list ADXClusters: %w", err)
+	}
+	if len(adxClusterList.Items) == 0 {
+		return false, nil, nil
 	}
 	var kustoEndpoints []string
 	seenDBs := make(map[string]string)

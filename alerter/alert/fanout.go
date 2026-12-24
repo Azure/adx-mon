@@ -921,6 +921,15 @@ func (q *endpointQueue) enqueueItemsLocked(pending []queuedItem) (evicted []queu
 			continue
 		}
 
+		if item.isSummary && q.queueLenLocked() >= q.maxQueueItems {
+			evicted = append(evicted, item)
+			q.markEvalLocked(item.evalID, DropReasonOverflow)
+			if summary := q.decrementEvalOnlyLocked(item.evalID); summary != nil {
+				pending = append(pending, *summary)
+			}
+			continue
+		}
+
 		for q.queueLenLocked() >= q.maxQueueItems {
 			dropped := q.popHeadRawLocked()
 			evicted = append(evicted, dropped)
@@ -962,6 +971,11 @@ func (q *endpointQueue) logAndCountOverflowDrop(dropped queuedItem) {
 		return
 	}
 	q.recordDrop(dropped.rule, DropReasonOverflow, true)
+	if dropped.isSummary {
+		logger.Warnf("Notification queue overflow (maxItems=%d) for %s; dropped generated notice",
+			q.maxQueueItems, q.endpoint.ID)
+		return
+	}
 	logger.Warnf("Notification queue overflow (maxItems=%d) for %s; dropped oldest queued alert",
 		q.maxQueueItems, q.endpoint.ID)
 }
