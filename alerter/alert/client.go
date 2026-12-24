@@ -103,6 +103,10 @@ func (c *Client) Create(ctx context.Context, endpoint string, alert Alert) error
 		return &deliveryError{message: "notification request failed", cause: err, retryable: true}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusCreated {
+		// Return as soon as headers confirm acceptance; empty bodies still reuse keep-alive on Close.
+		return nil
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		// Suppress further sends as soon as the headers arrive, even if the body stalls.
 		return ErrTooManyRequests
@@ -110,8 +114,5 @@ func (c *Client) Create(ctx context.Context, endpoint string, alert Alert) error
 
 	// Only the code determines delivery. Even the HTTP reason phrase can echo secrets.
 	io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
-	if resp.StatusCode != http.StatusCreated {
-		return &StatusError{StatusCode: resp.StatusCode}
-	}
-	return nil
+	return &StatusError{StatusCode: resp.StatusCode}
 }

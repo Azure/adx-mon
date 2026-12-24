@@ -136,3 +136,22 @@ func TestClient_Create_TooManyRequests(t *testing.T) {
 	go func() { done <- c.Create(t.Context(), server.URL+"/alerts", alert.Alert{}) }()
 	require.ErrorIs(t, recvWithTimeout(t, done, "429 before response body"), alert.ErrTooManyRequests)
 }
+
+func TestClient_Create_Stalled201BodyReturnsImmediately(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		rw.Header().Set("Content-Length", "100")
+		rw.WriteHeader(http.StatusCreated)
+		rw.(http.Flusher).Flush()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	c, err := alert.NewClient(30 * time.Second)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- c.Create(t.Context(), server.URL+"/alerts", alert.Alert{}) }()
+	require.NoError(t, recvWithTimeout(t, done, "201 before response body"))
+}

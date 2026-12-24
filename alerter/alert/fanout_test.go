@@ -1843,4 +1843,60 @@ func TestFanoutClient_SendOnceCappedAtItemDeadline(t *testing.T) {
 		require.Equal(t, beforeThrottledDrop+1, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonThrottled)))
 		require.Equal(t, beforeThrottledSent+1, metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeThrottled)))
 	})
+
+	t.Run("201 headers count as success without waiting for a stalled response body", func(t *testing.T) {
+		releaseBody := make(chan struct{})
+		releaseBodyOnce := sync.OnceFunc(func() { close(releaseBody) })
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Length", "2048")
+			w.WriteHeader(http.StatusCreated)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseBody:
+			}
+		}))
+		defer srv.Close()
+		defer releaseBodyOnce()
+
+		fc, err := alert.NewFanoutClient(
+			[]string{srv.URL},
+			alert.WithConcurrency(1),
+			alert.WithTimeout(30*time.Second),
+			alert.WithMaxItemAge(250*time.Millisecond),
+		)
+		require.NoError(t, err)
+		epID := fc.EndpointIDs()[0]
+		beforeTTL := metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonTTLExpired))
+		beforeSuccess := metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeSuccess))
+
+		require.NoError(t, fc.Open(context.Background()))
+		defer func() {
+			releaseBodyOnce()
+			_ = fc.Close()
+		}()
+
+		require.NoError(t, fc.Create(context.Background(), "", alert.Alert{
+			Title:    "stalled-201-body",
+			Severity: 2,
+			Source:   "ns/stalled-201-ttl",
+		}))
+
+		require.Eventually(t, func() bool {
+			return metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeSuccess)) == beforeSuccess+1
+		}, 3*time.Second, 5*time.Millisecond)
+
+		releaseBodyOnce()
+		require.NoError(t, fc.Close())
+
+		require.Equal(t, beforeTTL, metricValue(t, metrics.NotificationsDroppedTotal.WithLabelValues(epID, alert.DropReasonTTLExpired)))
+		require.Equal(t, beforeSuccess+1, metricValue(t, metrics.NotificationsSentTotal.WithLabelValues(epID, alert.OutcomeSuccess)))
+	})
 }

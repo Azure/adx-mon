@@ -212,11 +212,34 @@ func drainTimeoutFromArgs(args []string) time.Duration {
 	return drainTimeout
 }
 
+func isManagedFlag(arg, name string) (matched bool, takesNext bool) {
+	if arg == "--"+name || arg == "-"+name {
+		return true, true
+	}
+	if strings.HasPrefix(arg, "--"+name+"=") || strings.HasPrefix(arg, "-"+name+"=") {
+		return true, false
+	}
+	return false, false
+}
+
 func desiredAlerterArgs(currentArgs, alerterEndpoints, kustoEndpoints []string) []string {
+	replaceKusto := len(kustoEndpoints) > 0
 	preserved := make([]string, 0, len(currentArgs))
-	for _, arg := range currentArgs {
-		if strings.HasPrefix(arg, "--alerter-address=") || strings.HasPrefix(arg, "--kusto-endpoint=") {
+	for i := 0; i < len(currentArgs); i++ {
+		arg := currentArgs[i]
+		if ok, takesNext := isManagedFlag(arg, "alerter-address"); ok {
+			if takesNext && i+1 < len(currentArgs) && !strings.HasPrefix(currentArgs[i+1], "-") {
+				i++
+			}
 			continue
+		}
+		if replaceKusto {
+			if ok, takesNext := isManagedFlag(arg, "kusto-endpoint"); ok {
+				if takesNext && i+1 < len(currentArgs) && !strings.HasPrefix(currentArgs[i+1], "-") {
+					i++
+				}
+				continue
+			}
 		}
 		preserved = append(preserved, arg)
 	}
@@ -429,14 +452,30 @@ func (r *AlerterReconciler) templateData(ctx context.Context, alerter *adxmonv1.
 		return false, nil, fmt.Errorf("failed to list ADXClusters: %w", err)
 	}
 	var kustoEndpoints []string
+	seenDBs := make(map[string]string)
 	for _, cluster := range adxClusterList.Items {
 		if !meta.IsStatusConditionTrue(cluster.Status.Conditions, adxmonv1.ADXClusterConditionOwner) {
 			return false, nil, fmt.Errorf("ADXCluster is not ready")
 		}
-		if endpoint := resolvedClusterEndpoint(&cluster); endpoint != "" {
-			for _, db := range cluster.Spec.Databases {
-				kustoEndpoints = append(kustoEndpoints, db.DatabaseName+"="+endpoint)
+		endpoint := resolvedClusterEndpoint(&cluster)
+		if endpoint == "" {
+			return false, nil, fmt.Errorf("ADXCluster %s/%s has no resolved endpoint", cluster.Namespace, cluster.Name)
+		}
+		if cluster.Spec.Role != nil && *cluster.Spec.Role == adxmonv1.ClusterRoleFederated {
+			return false, nil, fmt.Errorf("ADXCluster %s/%s has role %q; discovered databases are not enumerated in spec.databases", cluster.Namespace, cluster.Name, *cluster.Spec.Role)
+		}
+		if len(cluster.Spec.Databases) == 0 {
+			return false, nil, fmt.Errorf("ADXCluster %s/%s has no databases in spec.databases", cluster.Namespace, cluster.Name)
+		}
+		for _, db := range cluster.Spec.Databases {
+			if prev, exists := seenDBs[db.DatabaseName]; exists {
+				if prev != endpoint {
+					return false, nil, fmt.Errorf("duplicate database %q across selected ADXClusters", db.DatabaseName)
+				}
+				continue
 			}
+			seenDBs[db.DatabaseName] = endpoint
+			kustoEndpoints = append(kustoEndpoints, db.DatabaseName+"="+endpoint)
 		}
 	}
 	slices.Sort(kustoEndpoints)

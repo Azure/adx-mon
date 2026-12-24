@@ -533,3 +533,170 @@ func TestAlerterReconciler_SecurityControlsValidation(t *testing.T) {
 	require.NotNil(t, sa.AutomountServiceAccountToken, "ServiceAccount automountServiceAccountToken should be explicitly set")
 	require.False(t, *sa.AutomountServiceAccountToken, "ServiceAccount automountServiceAccountToken should be false")
 }
+
+func TestDesiredAlerterArgs_StripsBothFlagFormsAndPreservesKustoWhenEmpty(t *testing.T) {
+	current := []string{
+		"--alerter-address", "https://removed-space.example",
+		"-alerter-address=https://removed-eq.example",
+		"--port=8080",
+		"--kusto-endpoint", "OldDB=https://old.kusto.windows.net",
+		"-kusto-endpoint=LegacyDB=https://legacy.kusto.windows.net",
+		"--concurrency=20",
+	}
+
+	got := desiredAlerterArgs(
+		current,
+		[]string{"https://new.example"},
+		[]string{"ProdDB=https://prod.kusto.windows.net"},
+	)
+	require.Equal(t, []string{
+		"--alerter-address=https://new.example",
+		"--port=8080",
+		"--concurrency=20",
+		"--kusto-endpoint=ProdDB=https://prod.kusto.windows.net",
+	}, got)
+
+	preservedKusto := desiredAlerterArgs(
+		current,
+		[]string{"https://new.example"},
+		nil,
+	)
+	require.Equal(t, []string{
+		"--alerter-address=https://new.example",
+		"--port=8080",
+		"--kusto-endpoint", "OldDB=https://old.kusto.windows.net",
+		"-kusto-endpoint=LegacyDB=https://legacy.kusto.windows.net",
+		"--concurrency=20",
+	}, preservedKusto)
+}
+
+func TestAlerterReconciler_RejectsIncompleteOrAmbiguousKustoMappings(t *testing.T) {
+	readyCond := []metav1.Condition{{Type: adxmonv1.ADXClusterConditionOwner, Status: metav1.ConditionTrue}}
+	federatedRole := adxmonv1.ClusterRoleFederated
+
+	cases := []struct {
+		name     string
+		clusters []*adxmonv1.ADXCluster
+		wantErr  string
+	}{
+		{
+			name: "empty spec.databases",
+			clusters: []*adxmonv1.ADXCluster{{
+				ObjectMeta: metav1.ObjectMeta{Name: "byo-cluster", Namespace: "default", Labels: map[string]string{"env": "prod"}},
+				Spec:       adxmonv1.ADXClusterSpec{Endpoint: "https://byo.kusto.windows.net"},
+				Status:     adxmonv1.ADXClusterStatus{Conditions: readyCond},
+			}},
+			wantErr: "has no databases in spec.databases",
+		},
+		{
+			name: "federated hub role",
+			clusters: []*adxmonv1.ADXCluster{{
+				ObjectMeta: metav1.ObjectMeta{Name: "hub-cluster", Namespace: "default", Labels: map[string]string{"env": "prod"}},
+				Spec: adxmonv1.ADXClusterSpec{
+					Endpoint: "https://hub.kusto.windows.net",
+					Role:     &federatedRole,
+					Databases: []adxmonv1.ADXClusterDatabaseSpec{
+						{DatabaseName: "Metrics", TelemetryType: adxmonv1.DatabaseTelemetryMetrics},
+					},
+				},
+				Status: adxmonv1.ADXClusterStatus{Conditions: readyCond},
+			}},
+			wantErr: "discovered databases are not enumerated in spec.databases",
+		},
+		{
+			name: "missing resolved endpoint on one of multiple selected clusters",
+			clusters: []*adxmonv1.ADXCluster{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "valid-cluster", Namespace: "default", Labels: map[string]string{"env": "prod"}},
+					Spec: adxmonv1.ADXClusterSpec{
+						Endpoint:  "https://valid.kusto.windows.net",
+						Databases: []adxmonv1.ADXClusterDatabaseSpec{{DatabaseName: "Metrics", TelemetryType: adxmonv1.DatabaseTelemetryMetrics}},
+					},
+					Status: adxmonv1.ADXClusterStatus{Conditions: readyCond},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "unresolved-cluster", Namespace: "default", Labels: map[string]string{"env": "prod"}},
+					Spec: adxmonv1.ADXClusterSpec{
+						Databases: []adxmonv1.ADXClusterDatabaseSpec{{DatabaseName: "Logs", TelemetryType: adxmonv1.DatabaseTelemetryLogs}},
+					},
+					Status: adxmonv1.ADXClusterStatus{Conditions: readyCond},
+				},
+			},
+			wantErr: "has no resolved endpoint",
+		},
+		{
+			name: "duplicate database across different clusters",
+			clusters: []*adxmonv1.ADXCluster{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "cluster-a", Namespace: "default", Labels: map[string]string{"env": "prod"}},
+					Spec: adxmonv1.ADXClusterSpec{
+						Endpoint:  "https://a.kusto.windows.net",
+						Databases: []adxmonv1.ADXClusterDatabaseSpec{{DatabaseName: "Metrics", TelemetryType: adxmonv1.DatabaseTelemetryMetrics}},
+					},
+					Status: adxmonv1.ADXClusterStatus{Conditions: readyCond},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "cluster-b", Namespace: "default", Labels: map[string]string{"env": "prod"}},
+					Spec: adxmonv1.ADXClusterSpec{
+						Endpoint:  "https://b.kusto.windows.net",
+						Databases: []adxmonv1.ADXClusterDatabaseSpec{{DatabaseName: "Metrics", TelemetryType: adxmonv1.DatabaseTelemetryMetrics}},
+					},
+					Status: adxmonv1.ADXClusterStatus{Conditions: readyCond},
+				},
+			},
+			wantErr: `duplicate database "Metrics" across selected ADXClusters`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, adxmonv1.AddToScheme(scheme))
+
+			alerter := &adxmonv1.Alerter{
+				ObjectMeta: metav1.ObjectMeta{Name: "prod-alerter", Namespace: "default", UID: "alerter-uid", Generation: 1},
+				Spec: adxmonv1.AlerterSpec{
+					Image:                 "alerter:v1",
+					NotificationEndpoints: []string{"https://hook.example"},
+					ADXClusterSelector:    &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+				},
+				Status: adxmonv1.AlerterStatus{
+					Conditions: []metav1.Condition{{
+						Type:               adxmonv1.AlerterConditionOwner,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Ready",
+						ObservedGeneration: 1,
+					}},
+				},
+			}
+			workingArgs := []string{
+				"--alerter-address=https://hook.example",
+				"--port=8080",
+				"--kusto-endpoint=ManualDB=https://manual.kusto.windows.net",
+			}
+			dep := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "alerter",
+					Namespace:       "default",
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(alerter, adxmonv1.GroupVersion.WithKind("Alerter"))},
+				},
+			}
+			dep.Spec.Template.Spec.Containers = []corev1.Container{{Image: "alerter:v1", Args: workingArgs}}
+
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(alerter, dep).WithStatusSubresource(alerter)
+			for _, c := range tc.clusters {
+				builder = builder.WithObjects(c)
+			}
+			cli := builder.Build()
+			r := &AlerterReconciler{Client: cli, Scheme: scheme}
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "prod-alerter"}})
+			require.ErrorContains(t, err, tc.wantErr)
+
+			var got appsv1.Deployment
+			require.NoError(t, cli.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "alerter"}, &got))
+			require.Equal(t, workingArgs, got.Spec.Template.Spec.Containers[0].Args, "working Deployment must not be overwritten")
+		})
+	}
+}
