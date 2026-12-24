@@ -322,24 +322,31 @@ func TestAlerterReconciler_ReconcileUpdatesDeploymentDirectly(t *testing.T) {
 		"--kusto-endpoint=StageDB=https://staging.kusto.windows.net",
 	}, dep.Spec.Template.Spec.Containers[0].Args)
 
-	// Custom --drain-timeout on the Deployment is preserved and drives terminationGracePeriodSeconds.
-	dep.Spec.Template.Spec.Containers[0].Args = []string{
-		"--alerter-address=http://notifier-3:8080",
-		"--drain-timeout=90s",
-		"--port=8080",
-		"--concurrency=20",
-		"--kusto-endpoint=StageDB=https://staging.kusto.windows.net",
+	// Custom --drain-timeout / -drain-timeout on the Deployment is preserved and drives terminationGracePeriodSeconds.
+	for _, drainArgs := range [][]string{
+		{"--drain-timeout=90s"},
+		{"-drain-timeout=90s"},
+		{"--drain-timeout", "90s"},
+		{"-drain-timeout", "90s"},
+	} {
+		dep.Spec.Template.Spec.TerminationGracePeriodSeconds = new(int64(30))
+		dep.Spec.Template.Spec.Containers[0].Args = append(
+			[]string{"--alerter-address=http://notifier-3:8080"},
+			append(drainArgs, "--port=8080", "--concurrency=20", "--kusto-endpoint=StageDB=https://staging.kusto.windows.net")...,
+		)
+		require.NoError(t, cli.Update(context.Background(), dep))
+
+		res, err = r.Reconcile(context.Background(), req)
+		require.NoError(t, err)
+		require.False(t, res.IsZero())
+
+		require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "alerter"}, dep))
+		require.Equal(t, alerterpkg.TerminationGracePeriodSeconds(90*time.Second), *dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
+		require.Less(t, alerterpkg.ShutdownBudget(90*time.Second), time.Duration(*dep.Spec.Template.Spec.TerminationGracePeriodSeconds)*time.Second)
+		for _, part := range drainArgs {
+			require.Contains(t, dep.Spec.Template.Spec.Containers[0].Args, part)
+		}
 	}
-	require.NoError(t, cli.Update(context.Background(), dep))
-
-	res, err = r.Reconcile(context.Background(), req)
-	require.NoError(t, err)
-	require.False(t, res.IsZero())
-
-	require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "alerter"}, dep))
-	require.Equal(t, alerterpkg.TerminationGracePeriodSeconds(90*time.Second), *dep.Spec.Template.Spec.TerminationGracePeriodSeconds)
-	require.Less(t, alerterpkg.ShutdownBudget(90*time.Second), time.Duration(*dep.Spec.Template.Spec.TerminationGracePeriodSeconds)*time.Second)
-	require.Contains(t, dep.Spec.Template.Spec.Containers[0].Args, "--drain-timeout=90s")
 
 	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, alerter))
 	require.Empty(t, alerter.Spec.AppliedProvisionState)
@@ -397,36 +404,73 @@ func TestAlerterReconciler_RejectsConflictingNotificationEndpoints(t *testing.T)
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, adxmonv1.AddToScheme(scheme))
 
-	alerter := &adxmonv1.Alerter{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "invalid-alerter",
-			Namespace: "default",
+	for _, tc := range []struct {
+		name string
+		spec adxmonv1.AlerterSpec
+	}{
+		{
+			name: "both set",
+			spec: adxmonv1.AlerterSpec{
+				NotificationEndpoint:  "http://notifier-a:8080",
+				NotificationEndpoints: []string{"http://notifier-b:8080"},
+				ADXClusterSelector:    &metav1.LabelSelector{},
+			},
 		},
-		Spec: adxmonv1.AlerterSpec{
-			NotificationEndpoint:  "http://notifier-a:8080",
-			NotificationEndpoints: []string{"http://notifier-b:8080"},
-			ADXClusterSelector:    &metav1.LabelSelector{},
+		{
+			name: "neither set",
+			spec: adxmonv1.AlerterSpec{
+				ADXClusterSelector: &metav1.LabelSelector{},
+			},
 		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alerter := &adxmonv1.Alerter{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "invalid-alerter",
+					Namespace:  "default",
+					UID:        "invalid-uid",
+					Generation: 1,
+				},
+				Spec: tc.spec,
+			}
+			workingArgs := []string{
+				"--alerter-address=http://existing-notifier:8080",
+				"--port=8080",
+				"--kusto-endpoint=ProdDB=https://prod.kusto.windows.net",
+			}
+			dep := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "alerter",
+					Namespace:       "default",
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(alerter, adxmonv1.GroupVersion.WithKind("Alerter"))},
+				},
+			}
+			dep.Spec.Template.Spec.Containers = []corev1.Container{{Image: "alerter:v1", Args: workingArgs}}
+
+			cli := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(alerter, dep).
+				WithStatusSubresource(&adxmonv1.Alerter{}).
+				Build()
+
+			r := &AlerterReconciler{Client: cli, Scheme: scheme}
+			res, err := r.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Namespace: "default", Name: "invalid-alerter"},
+			})
+			require.NoError(t, err)
+			require.True(t, res.IsZero())
+
+			require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "invalid-alerter"}, alerter))
+			cond := meta.FindStatusCondition(alerter.Status.Conditions, adxmonv1.AlerterConditionOwner)
+			require.NotNil(t, cond)
+			require.Equal(t, metav1.ConditionFalse, cond.Status)
+			require.Equal(t, "InvalidSpec", cond.Reason)
+
+			var got appsv1.Deployment
+			require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "alerter"}, &got))
+			require.Equal(t, workingArgs, got.Spec.Template.Spec.Containers[0].Args, "running Deployment receivers must not be modified on InvalidSpec")
+		})
 	}
-
-	cli := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithObjects(alerter).
-		WithStatusSubresource(&adxmonv1.Alerter{}).
-		Build()
-
-	r := &AlerterReconciler{Client: cli, Scheme: scheme}
-	res, err := r.Reconcile(context.Background(), ctrl.Request{
-		NamespacedName: types.NamespacedName{Namespace: "default", Name: "invalid-alerter"},
-	})
-	require.NoError(t, err)
-	require.True(t, res.IsZero())
-
-	require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "invalid-alerter"}, alerter))
-	cond := meta.FindStatusCondition(alerter.Status.Conditions, adxmonv1.AlerterConditionOwner)
-	require.NotNil(t, cond)
-	require.Equal(t, metav1.ConditionFalse, cond.Status)
-	require.Equal(t, "InvalidSpec", cond.Reason)
 }
 
 func TestAlerterReconciler_SecurityControlsValidation(t *testing.T) {

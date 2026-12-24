@@ -8,7 +8,7 @@ import (
 )
 
 // AlerterSpec defines the desired state of Alerter
-// +kubebuilder:validation:XValidation:rule="(has(self.notificationEndpoint) && size(self.notificationEndpoint) > 0) != (has(self.notificationEndpoints) && size(self.notificationEndpoints) > 0) && (!has(self.notificationEndpoint) || !has(self.notificationEndpoints)) && (!has(self.notificationEndpoints) || self.notificationEndpoints.all(e, size(e) > 0))",message="exactly one of notificationEndpoint or notificationEndpoints must be specified"
+// +kubebuilder:validation:XValidation:rule="(has(self.notificationEndpoint) && size(self.notificationEndpoint) > 0) != (has(self.notificationEndpoints) && size(self.notificationEndpoints) > 0) && (!has(self.notificationEndpoint) || !has(self.notificationEndpoints))",message="exactly one of notificationEndpoint or notificationEndpoints must be specified"
 type AlerterSpec struct {
 	//+kubebuilder:validation:Optional
 	// Image is the container image to use for the alerter component. Optional; if omitted, a default image will be used.

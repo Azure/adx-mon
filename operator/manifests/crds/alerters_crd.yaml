@@ -137,8 +137,6 @@ spec:
               rule: (has(self.notificationEndpoint) && size(self.notificationEndpoint)
                 > 0) != (has(self.notificationEndpoints) && size(self.notificationEndpoints)
                 > 0) && (!has(self.notificationEndpoint) || !has(self.notificationEndpoints))
-                && (!has(self.notificationEndpoints) || self.notificationEndpoints.all(e,
-                size(e) > 0))
           status:
             description: AlerterStatus defines the observed state of Alerter
             properties:

@@ -61,6 +61,7 @@ func TestAlerterSpecCRDSchemaAndCELValidation(t *testing.T) {
 				rule := specSchema.XValidations[0].Rule
 				require.Contains(t, rule, "has(self.notificationEndpoint)")
 				require.Contains(t, rule, "has(self.notificationEndpoints)")
+				require.NotContains(t, rule, ".all(", "CEL rule must avoid unbounded list iteration to satisfy Kubernetes static cost validation")
 
 				env, err := cel.NewEnv(
 					cel.Variable("self", cel.MapType(cel.StringType, cel.DynType)),
@@ -117,13 +118,6 @@ func TestAlerterSpecCRDSchemaAndCELValidation(t *testing.T) {
 						name: "invalid when notificationEndpoints is empty list",
 						selfObj: map[string]any{
 							"notificationEndpoints": []string{},
-						},
-						valid: false,
-					},
-					{
-						name: "invalid when notificationEndpoints contains empty item",
-						selfObj: map[string]any{
-							"notificationEndpoints": []string{"http://notifier-a:8080", ""},
 						},
 						valid: false,
 					},

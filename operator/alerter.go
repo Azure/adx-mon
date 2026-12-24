@@ -195,15 +195,19 @@ func drainTimeoutFromArgs(args []string) time.Duration {
 	drainTimeout := alert.DefaultDrainTimeout
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		ok, takesNext := isManagedFlag(arg, "drain-timeout")
+		if !ok {
+			continue
+		}
 		var raw string
-		switch {
-		case strings.HasPrefix(arg, "--drain-timeout="):
-			raw = strings.TrimPrefix(arg, "--drain-timeout=")
-		case arg == "--drain-timeout" && i+1 < len(args):
+		if takesNext {
+			if i+1 >= len(args) {
+				continue
+			}
 			i++
 			raw = args[i]
-		default:
-			continue
+		} else if _, val, found := strings.Cut(arg, "="); found {
+			raw = val
 		}
 		if parsed, err := time.ParseDuration(raw); err == nil && parsed > alert.DefaultRequestTimeout {
 			drainTimeout = parsed
@@ -405,7 +409,7 @@ func resolvedNotificationEndpoints(spec adxmonv1.AlerterSpec) ([]string, error) 
 	case spec.NotificationEndpoint != "":
 		raw = []string{spec.NotificationEndpoint}
 	default:
-		return nil, nil
+		return nil, fmt.Errorf("exactly one of notificationEndpoint or notificationEndpoints must be specified")
 	}
 
 	seen := make(map[string]struct{}, len(raw))
