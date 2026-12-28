@@ -82,6 +82,17 @@ type ADXClusterFederationSpec struct {
 	//+kubebuilder:validation:Pattern=^(\d+h)?(\d+m)?(\d+s)?$
 	// If role is "Federated", specifies the ADX cluster's heartbeat table TTL.
 	HeartbeatTTL *string `json:"heartbeatTTL,omitempty"`
+
+	// EntityGroupSuffix is appended to each database name in generated entity groups and functions.
+	//+kubebuilder:validation:Optional
+	//+kubebuilder:default=Spoke
+	//+kubebuilder:validation:Pattern=^[a-zA-Z0-9_]+$
+	//+kubebuilder:validation:MaxLength=64
+	EntityGroupSuffix string `json:"entityGroupSuffix,omitempty"`
+
+	// IncludeCurrentCluster adds or replaces current_cluster with the source endpoint in generated functions.
+	//+kubebuilder:validation:Optional
+	IncludeCurrentCluster bool `json:"includeCurrentCluster,omitempty"`
 }
 
 type ADXClusterFederatedClusterSpec struct {

@@ -76,6 +76,35 @@ Federation mode: `Partition` (local storage + heartbeat to hub) or `Federated` (
 - `heartbeatDatabase`, `heartbeatTable`: where partitions write
 - `heartbeatTTL`: freshness window (default `1h`)
 
+Optional hub settings:
+
+- `entityGroupSuffix`: suffix for generated group names and function references (default `Spoke`; 1-64 letters, digits or underscores). Changing the suffix does not delete old groups.
+- `includeCurrentCluster`: add `current_cluster = X.$current_cluster_endpoint` to every generated function (default `false`). This replaces a column of the same name.
+
+For example, to use `LogsSpokes` for the `Logs` database and identify the source of each row:
+
+```yaml
+spec:
+  role: Federated
+  federation:
+    heartbeatDatabase: Federation
+    heartbeatTable: Operator
+    heartbeatTTL: 1h
+    entityGroupSuffix: Spokes
+    includeCurrentCluster: true
+```
+
+The generated `Events()` function runs:
+
+```kusto
+macro-expand isfuzzy=true best_effort=true LogsSpokes as X
+(
+    X.Events | extend current_cluster = X.$current_cluster_endpoint
+)
+```
+
+Before enabling a hub, verify that all expected partitions report fresh schemas and stop any other publisher of the same groups and functions. The operator uses the latest heartbeat per endpoint within `heartbeatTTL`. An expired or unusable heartbeat can remove a member from a group. If no partition reports a database, the operator leaves its existing group untouched.
+
 ### `criteriaExpression`
 Optional CEL expression against operator cluster labels. Empty/missing = `true`. Errors/false → reconciliation blocked. Example: `labels["geo"] == "eu" && labels.has("tier")` keeps the object scoped to European, tiered operators. See the [CEL language spec](https://opensource.google/projects/cel) for expression syntax.
 
@@ -91,7 +120,11 @@ Authentication: `DefaultAzureCredential` for the local cluster and, when `manage
 Failures to push heartbeats surface in the operator logs (`adxcluster-controller` logger) alongside the CRD name; reconcile once connectivity or permissions are restored.
 
 ### Federated Hubs  
-Every 10min: query heartbeat table (`WHERE Timestamp > ago(heartbeatTTL)`) → extract partition schemas → ensure OTLP hub tables exist → generate cross-cluster functions.
+Every 10min: query heartbeat table (`WHERE Timestamp > ago(heartbeatTTL)`) → extract partition schemas → reconcile entity groups → ensure OTLP hub tables exist → generate cross-cluster functions.
+
+The operator lists entity groups in each available hub database, creates missing groups and alters changed groups in place. Member order, hostname case, the `https://` prefix and a trailing slash do not trigger changes. The hub identity needs Database Admin permissions for [entity group management](https://learn.microsoft.com/kusto/management/entity-groups).
+
+Function scripts continue after individual command failures. The operator checks the result of each command and reports reconciliation failure if a command failed, was skipped, or returned no result. Successful changes are not rolled back.
 
 Heartbeat table schema: `Timestamp:datetime, ClusterEndpoint:string, Schema:dynamic, PartitionMetadata:dynamic`
 
@@ -99,7 +132,7 @@ Hub tables: OTLP schema `Timestamp:datetime, ObservedTimestamp:datetime, TraceId
 
 Hub tables inherit ADX defaults for retention; set custom policies post-creation if required (the controller does not mutate them).
 
-Federation functions: `.create-or-alter function with (skipvalidation=true) <table>() { macro-expand isfuzzy=true best_effort=true <database>Spoke as X ( X.<table> ) }` — generated for both tables and views discovered on partition clusters. Scripts split at 1MB. The `macro-expand` fans a single logical function across all remote databases in the named entity group discovered in heartbeats, so callers can query the hub without enumerating partitions. The `isfuzzy=true best_effort=true` options allow the function to succeed and return partial results when some spokes are missing a particular table, preventing failures in heterogeneous environments.
+Default federation functions: `.create-or-alter function with (skipvalidation=true) <table>() { macro-expand isfuzzy=true best_effort=true <database>Spoke as X ( X.<table> ) }` — generated for both tables and views discovered on partition clusters. Scripts split at 1MB. The `macro-expand` fans a single logical function across all remote databases in the named entity group discovered in heartbeats, so callers can query the hub without enumerating partitions. The `isfuzzy=true best_effort=true` options allow the function to succeed and return partial results when some spokes are missing a particular table, preventing failures in heterogeneous environments.
 
 Functions are created with `skipvalidation=true`, following [Microsoft guidance](https://learn.microsoft.com/kusto/management/create-function) for cross-cluster functions created via scripts. As a result, the hub operator's identity does not need any permissions on spoke databases: the hub never contacts spokes during reconciliation, and ADX does not resolve remote spoke tables when the function is created. Validation is deferred to query time, so errors in a generated function surface when it is queried rather than during reconciliation. Callers querying hub functions (users, alerter, etc.) still need `Database Viewer` on the spoke databases they read.
 

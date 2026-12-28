@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1358,6 +1360,10 @@ func (r *AdxReconciler) FederateClusters(ctx context.Context, cluster *adxmonv1.
 		return ctrl.Result{}, nil
 	}
 
+	opts, err := newFederationOptions(cluster.Spec.Federation)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("invalid federation configuration: %w", err)
+	}
 	logger.Infof("ADXCluster %s: starting federation reconciliation", cluster.Spec.ClusterName)
 
 	// Step 1: Create Kusto client
@@ -1388,7 +1394,7 @@ func (r *AdxReconciler) FederateClusters(ctx context.Context, cluster *adxmonv1.
 	entityCount := federationEntityCount(state)
 	logger.Infof("ADXCluster %s: processed heartbeat data from %d partition clusters: databases=%d databaseNames=%s logicalEntities=%d parseErrors=%d", cluster.Spec.ClusterName, state.EndpointCount, dbCount, formatNameList(federationDatabaseNames(state), 10), entityCount, len(state.ParseErrors))
 	if state.EndpointCount == 0 {
-		logger.Warnf("ADXCluster %s: no fresh heartbeat rows found in %s.%s within TTL %s; federation will not discover new partition tables or views this cycle", cluster.Spec.ClusterName, *cluster.Spec.Federation.HeartbeatDatabase, *cluster.Spec.Federation.HeartbeatTable, *cluster.Spec.Federation.HeartbeatTTL)
+		logger.Warnf("ADXCluster %s: no usable heartbeat rows in %s.%s within TTL %s; rejected=%d", cluster.Spec.ClusterName, *cluster.Spec.Federation.HeartbeatDatabase, *cluster.Spec.Federation.HeartbeatTable, *cluster.Spec.Federation.HeartbeatTTL, len(state.ParseErrors))
 	}
 	if entityCount == 0 && state.EndpointCount > 0 {
 		logger.Warnf("ADXCluster %s: fresh heartbeat rows were found, but no tables or views were discovered; hub tables and functions will not be updated this cycle", cluster.Spec.ClusterName)
@@ -1423,15 +1429,10 @@ func (r *AdxReconciler) FederateClusters(ctx context.Context, cluster *adxmonv1.
 		logger.Warnf("ADXCluster %s: skipping %d unavailable hub databases this cycle: %s; provision them or grant the operator access to enable synchronization", cluster.Spec.ClusterName, len(skippedDatabases), formatNameList(skippedDatabases, 10))
 	}
 
-	// Step 6: Generate and execute entity group definitions
-	entityGroupsByDB := generateEntityGroupDefinitions(state.SpokeDBEndpoints, hubDatabases)
-	logger.Infof("ADXCluster %s: updating entity groups for %d databases", cluster.Spec.ClusterName, len(entityGroupsByDB))
-	for db, entityGroups := range entityGroupsByDB {
-		logger.Infof("ADXCluster %s: executing %d entity group statements for database %s", cluster.Spec.ClusterName, len(entityGroups), db)
-		scripts := splitKustoScripts(entityGroups, maxKustoScriptSz)
-		if err := executeKustoScripts(ctx, client, db, scripts); err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to execute entity group scripts for db %s: %w", db, err)
-		}
+	// Step 6: Reconcile groups before publishing functions that reference them.
+	groups := generateEntityGroupDefinitions(state.SpokeDBEndpoints, hubDatabases, opts)
+	if err := reconcileFederationGroups(ctx, client, groups); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to reconcile entity groups: %w", err)
 	}
 
 	// Step 7: Ensure hub tables exist for all tables and views
@@ -1448,16 +1449,24 @@ func (r *AdxReconciler) FederateClusters(ctx context.Context, cluster *adxmonv1.
 	}
 
 	// Step 8: Generate function definitions
-	funcsByDB := generateKustoFunctionDefinitions(tableEndpoints)
+	funcsByDB := generateKustoFunctionDefinitions(tableEndpoints, opts)
 
 	// Step 9: For each database, split scripts and execute
 	logger.Infof("ADXCluster %s: updating Kusto functions for %d databases", cluster.Spec.ClusterName, len(funcsByDB))
-	for db, funcs := range funcsByDB {
+	var publicationErrors []error
+	for _, db := range slices.Sorted(maps.Keys(funcsByDB)) {
+		if err := ctx.Err(); err != nil {
+			return ctrl.Result{}, err
+		}
+		funcs := funcsByDB[db]
 		logger.Infof("ADXCluster %s: executing %d functions for database %s", cluster.Spec.ClusterName, len(funcs), db)
 		scripts := splitKustoScripts(funcs, maxKustoScriptSz)
 		if err := executeKustoScripts(ctx, client, db, scripts); err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to execute Kusto scripts for db %s: %w", db, err)
+			publicationErrors = append(publicationErrors, fmt.Errorf("publish functions in %s: %w", db, err))
 		}
+	}
+	if err := errors.Join(publicationErrors...); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	logger.Infof("ADXCluster %s: federation reconciliation complete, requeuing in %v", cluster.Spec.ClusterName, requeueLong)
@@ -1628,14 +1637,34 @@ func federationDatabaseNames(state *FederationState) []string {
 // processHeartbeatRow processes a single heartbeat row and updates the federation state.
 // Schema parsing errors are recorded but do not stop processing.
 func (s *FederationState) processHeartbeatRow(row HeartbeatRow) {
+	if strings.TrimSpace(row.ClusterEndpoint) == "" {
+		s.ParseErrors = append(s.ParseErrors, "missing cluster endpoint")
+		return
+	}
 	var schemas []ADXClusterSchema
-	if err := json.Unmarshal(row.Schema, &schemas); err != nil {
-		s.ParseErrors = append(s.ParseErrors, fmt.Sprintf("endpoint %s: %v", row.ClusterEndpoint, err))
+	if len(row.Schema) > 0 {
+		if err := json.Unmarshal(row.Schema, &schemas); err != nil {
+			s.ParseErrors = append(s.ParseErrors, fmt.Sprintf("endpoint %s: %v", row.ClusterEndpoint, err))
+			return
+		}
+	}
+	switch {
+	case schemas == nil:
+		s.ParseErrors = append(s.ParseErrors, fmt.Sprintf("endpoint %s: null heartbeat schema; check the Schema column size limit", row.ClusterEndpoint))
+		return
+	case len(schemas) == 0:
+		s.ParseErrors = append(s.ParseErrors, fmt.Sprintf("endpoint %s: heartbeat reports no databases", row.ClusterEndpoint))
 		return
 	}
 
+	// Validate the whole row before adding any of its databases to discovery.
+	for _, schema := range schemas {
+		if strings.TrimSpace(schema.Database) == "" {
+			s.ParseErrors = append(s.ParseErrors, fmt.Sprintf("endpoint %s: missing database name", row.ClusterEndpoint))
+			return
+		}
+	}
 	s.EndpointCount++
-
 	for _, schema := range schemas {
 		db := schema.Database
 
@@ -1824,71 +1853,21 @@ func tableExists(ctx context.Context, client *azkustodata.Client, database, tabl
 	return rec.Count > 0, nil
 }
 
-// generateEntityGroupDefinitions generates entity group definitions for spoke databases, replicated across all hub databases.
-// Each spoke database gets an entity group named "{SpokeDatabaseName}Spoke" containing all cluster endpoints
-// that have that database. These entity groups are created in every hub database.
-// Note: ADX does not support .create-or-alter for entity groups, so we use .drop followed by .create.
-// The script executes with ContinueOnErrors=true, so the drop will succeed even if the entity group doesn't exist.
-func generateEntityGroupDefinitions(spokeDBEndpoints map[string][]string, hubDatabases []string) map[string][]string {
-	// Sort spoke database names for deterministic output
-	var spokeDBNames []string
-	for db := range spokeDBEndpoints {
-		spokeDBNames = append(spokeDBNames, db)
-	}
-	sort.Strings(spokeDBNames)
-
-	// Sort hub databases for deterministic output
-	sortedHubDBs := append([]string(nil), hubDatabases...)
-	sort.Strings(sortedHubDBs)
-
-	// Generate entity group statements for each spoke database
-	entityGroupsByHubDB := make(map[string][]string)
-	for _, spokeDB := range spokeDBNames {
-		endpoints := spokeDBEndpoints[spokeDB]
-		if len(endpoints) == 0 {
-			continue
-		}
-
-		// Sort endpoints for deterministic output
-		sortedEndpoints := append([]string(nil), endpoints...)
-		sort.Strings(sortedEndpoints)
-
-		// Build the entity list: cluster('ep1').database('db'), cluster('ep2').database('db'), ...
-		var entities []string
-		for _, ep := range sortedEndpoints {
-			entities = append(entities, fmt.Sprintf("cluster('%s').database('%s')", ep, spokeDB))
-		}
-
-		// Entity group name: {SpokeDatabaseName}Spoke
-		entityGroupName := fmt.Sprintf("%sSpoke", spokeDB)
-		// ADX doesn't support .create-or-alter for entity groups, so we drop first then create.
-		// The drop may fail if the entity group doesn't exist, but ContinueOnErrors=true handles this.
-		dropStmt := fmt.Sprintf(".drop entity_group %s", entityGroupName)
-		createStmt := fmt.Sprintf(".create entity_group %s (%s)", entityGroupName, strings.Join(entities, ", "))
-
-		// Replicate this entity group definition to all hub databases
-		for _, hubDB := range sortedHubDBs {
-			entityGroupsByHubDB[hubDB] = append(entityGroupsByHubDB[hubDB], dropStmt, createStmt)
-		}
-	}
-
-	return entityGroupsByHubDB
-}
-
-// Helper: Generate Kusto function definitions for each table
-// References the named entity groups created by generateEntityGroupDefinitions (e.g., "MetricsSpoke", "LogsSpoke")
-func generateKustoFunctionDefinitions(dbTableEndpoints map[string]map[string][]string) map[string][]string {
+func generateKustoFunctionDefinitions(dbTableEndpoints map[string]map[string][]string, opts federationOptions) map[string][]string {
 	funcsByDB := make(map[string][]string)
 	for db, tableMap := range dbTableEndpoints {
-		// Reference the named entity group for this spoke database
-		entityGroupName := fmt.Sprintf("%sSpoke", db)
-		for table := range tableMap {
+		entityGroupName := opts.groupName(db)
+		for _, table := range slices.Sorted(maps.Keys(tableMap)) {
 			// Note: When referencing a stored entity group, do NOT use "entity_group" keyword prefix.
 			// Correct: macro-expand MyGroup as X ( X.Table )
 			// Wrong:   macro-expand entity_group MyGroup as X ( X.Table )
 			// isfuzzy=true best_effort=true allows the function to succeed even when some spokes
 			// are missing the table, returning partial results instead of an error.
-			macro := fmt.Sprintf("macro-expand isfuzzy=true best_effort=true %s as X ( X.%s )", entityGroupName, table)
+			source := "X." + table
+			if opts.includeCurrentCluster {
+				source += " | extend current_cluster = X.$current_cluster_endpoint"
+			}
+			macro := fmt.Sprintf("macro-expand isfuzzy=true best_effort=true %s as X ( %s )", entityGroupName, source)
 			// skipvalidation=true follows Microsoft guidance for cross-cluster functions created via scripts
 			// and avoids requiring the hub operator identity to have access to spoke databases.
 			// See https://learn.microsoft.com/kusto/management/create-function
@@ -1899,9 +1878,9 @@ func generateKustoFunctionDefinitions(dbTableEndpoints map[string]map[string][]s
 	return funcsByDB
 }
 
-// Helper: Split Kusto scripts if they approach 1MB and add script preamble and comments
+const scriptPreamble = ".execute database script with (ContinueOnErrors=true)\n<|\n"
+
 func splitKustoScripts(funcs []string, maxSize int) [][]string {
-	const scriptPreamble = ".execute database script with (ContinueOnErrors=true)\n<|\n"
 	var scripts [][]string
 	var current []string
 	currentSize := len(scriptPreamble)
@@ -1923,15 +1902,44 @@ func splitKustoScripts(funcs []string, maxSize int) [][]string {
 	return scripts
 }
 
-// Helper: Execute Kusto scripts in a database, using the .execute database script preamble
 func executeKustoScripts(ctx context.Context, client *azkustodata.Client, database string, scripts [][]string) error {
-	const scriptPreamble = ".execute database script with (ContinueOnErrors=true)\n<|\n"
-	for _, script := range scripts {
+	var failures []error
+	for i, script := range scripts {
 		fullScript := scriptPreamble + strings.Join(script, "")
-		_, err := client.Mgmt(ctx, database, kql.New("").AddUnsafe(fullScript))
+		result, err := client.Mgmt(ctx, database, kql.New("").AddUnsafe(fullScript))
 		if err != nil {
-			return fmt.Errorf("failed to execute Kusto script: %w", err)
+			failures = append(failures, fmt.Errorf("execute script %d: %w", i+1, err))
+			break
 		}
+		if err := checkScriptResults(result, len(script)); err != nil {
+			failures = append(failures, fmt.Errorf("script %d: %w", i+1, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// ContinueOnErrors reports individual failures in the result set, not as SDK errors.
+func checkScriptResults(result query.Dataset, expected int) error {
+	seen := 0
+	for _, table := range result.Tables() {
+		if !table.IsPrimaryResult() {
+			continue
+		}
+		for _, row := range table.Rows() {
+			seen++
+			var command struct {
+				Result string `kusto:"Result"`
+			}
+			if err := row.ToStruct(&command); err != nil {
+				return fmt.Errorf("read command %d result: %w", seen, err)
+			}
+			if command.Result != "Completed" {
+				return fmt.Errorf("command %d did not complete: result=%q", seen, command.Result)
+			}
+		}
+	}
+	if seen != expected {
+		return fmt.Errorf("expected %d command results, got %d", expected, seen)
 	}
 	return nil
 }

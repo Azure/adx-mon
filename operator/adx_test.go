@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -794,6 +795,17 @@ func TestProcessHeartbeatRowInvalidSchema(t *testing.T) {
 	require.Contains(t, state.ParseErrors[0], "ep1")
 }
 
+func TestHeartbeatMissingIdentifiers(t *testing.T) {
+	state := NewFederationState()
+	state.processHeartbeatRow(HeartbeatRow{Schema: json.RawMessage(`[{"database":"Logs"}]`)})
+	state.processHeartbeatRow(HeartbeatRow{ClusterEndpoint: "east", Schema: json.RawMessage(`[{"database":"Logs"},{}]`)})
+	require.Len(t, state.ParseErrors, 2)
+	require.Zero(t, state.EndpointCount)
+	require.Empty(t, state.DBSet)
+	require.Empty(t, state.SpokeDBEndpoints)
+	require.Empty(t, state.DBTableEndpoints)
+}
+
 func TestFederationStateMultipleEndpoints(t *testing.T) {
 	state := NewFederationState()
 
@@ -845,9 +857,8 @@ func TestGenerateEntityGroupDefinitions(t *testing.T) {
 		name             string
 		schemaByEndpoint map[string][]ADXClusterSchema
 		hubDatabases     []string
-		wantEntityGroups map[string][]string // hubDB -> expected entity group statements
-		wantReplication  int                 // expected number of hub DBs with entity groups
-		wantGroupsPerHub int                 // expected number of entity groups per hub DB (each group = 2 statements: drop + create)
+		wantReplication  int // expected number of hub DBs with entity groups
+		wantGroupsPerHub int
 	}{
 		{
 			name: "single spoke database, multiple hub databases",
@@ -907,14 +918,13 @@ func TestGenerateEntityGroupDefinitions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			spokeDBEndpoints := schemaToSpokeDBEndpoints(tt.schemaByEndpoint)
-			result := generateEntityGroupDefinitions(spokeDBEndpoints, tt.hubDatabases)
+			result := generateEntityGroupDefinitions(spokeDBEndpoints, tt.hubDatabases, federationOptions{})
 
 			// Check replication count
 			require.Len(t, result, tt.wantReplication)
 
-			// Check entity groups per hub (each entity group generates 2 statements: drop + create)
 			for hubDB, entityGroups := range result {
-				require.Len(t, entityGroups, tt.wantGroupsPerHub*2, "hub database %s should have %d statements (%d entity groups x 2 statements each)", hubDB, tt.wantGroupsPerHub*2, tt.wantGroupsPerHub)
+				require.Len(t, entityGroups, tt.wantGroupsPerHub, "hub database %s", hubDB)
 			}
 		})
 	}
@@ -928,40 +938,16 @@ func TestGenerateEntityGroupDefinitions_Naming(t *testing.T) {
 	hubDatabases := []string{"HubDB"}
 
 	spokeDBEndpoints := schemaToSpokeDBEndpoints(schemaByEndpoint)
-	result := generateEntityGroupDefinitions(spokeDBEndpoints, hubDatabases)
+	result := generateEntityGroupDefinitions(spokeDBEndpoints, hubDatabases, federationOptions{})
 	require.Contains(t, result, "HubDB")
 
 	entityGroups := result["HubDB"]
-	// 2 entity groups x 2 statements each (drop + create) = 4 statements
-	require.Len(t, entityGroups, 4)
-
-	// Check naming pattern: {SpokeDatabaseName}Spoke
-	// Statements should be in order: drop LogsSpoke, create LogsSpoke, drop MetricsSpoke, create MetricsSpoke
-	// (sorted by database name: Logs < Metrics)
-	foundMetricsDrop := false
-	foundMetricsCreate := false
-	foundLogsDrop := false
-	foundLogsCreate := false
-	for _, stmt := range entityGroups {
-		if stmt == ".drop entity_group MetricsSpoke" {
-			foundMetricsDrop = true
-		}
-		if strings.Contains(stmt, ".create entity_group MetricsSpoke") {
-			foundMetricsCreate = true
-			require.Contains(t, stmt, "cluster('https://cluster1.kusto.net').database('Metrics')")
-		}
-		if stmt == ".drop entity_group LogsSpoke" {
-			foundLogsDrop = true
-		}
-		if strings.Contains(stmt, ".create entity_group LogsSpoke") {
-			foundLogsCreate = true
-			require.Contains(t, stmt, "cluster('https://cluster2.kusto.net').database('Logs')")
-		}
-	}
-	require.True(t, foundMetricsDrop, "should have .drop MetricsSpoke")
-	require.True(t, foundMetricsCreate, "should have .create MetricsSpoke")
-	require.True(t, foundLogsDrop, "should have .drop LogsSpoke")
-	require.True(t, foundLogsCreate, "should have .create LogsSpoke")
+	require.Len(t, entityGroups, 2)
+	require.Equal(t, ".create entity_group LogsSpoke (cluster('https://cluster2.kusto.net').database('Logs'))", entityGroups[0].statement(nil))
+	require.Equal(t, ".create entity_group MetricsSpoke (cluster('https://cluster1.kusto.net').database('Metrics'))", entityGroups[1].statement(nil))
+	require.Empty(t, entityGroups[0].statement(map[string][]string{"LogsSpoke": entityGroups[0].entities}))
+	require.Equal(t, ".alter entity_group LogsSpoke (cluster('https://cluster2.kusto.net').database('Logs'))",
+		entityGroups[0].statement(map[string][]string{"LogsSpoke": {"cluster('old').database('Logs')"}}))
 }
 
 func TestGenerateEntityGroupDefinitions_MultipleEndpoints(t *testing.T) {
@@ -974,15 +960,10 @@ func TestGenerateEntityGroupDefinitions_MultipleEndpoints(t *testing.T) {
 	hubDatabases := []string{"HubDB"}
 
 	spokeDBEndpoints := schemaToSpokeDBEndpoints(schemaByEndpoint)
-	result := generateEntityGroupDefinitions(spokeDBEndpoints, hubDatabases)
+	result := generateEntityGroupDefinitions(spokeDBEndpoints, hubDatabases, federationOptions{})
 	require.Contains(t, result, "HubDB")
-	// 1 entity group x 2 statements (drop + create) = 2 statements
-	require.Len(t, result["HubDB"], 2)
-
-	// First statement should be drop, second should be create
-	require.Equal(t, ".drop entity_group MetricsSpoke", result["HubDB"][0])
-
-	createStmt := result["HubDB"][1]
+	require.Len(t, result["HubDB"], 1)
+	createStmt := result["HubDB"][0].statement(nil)
 	require.Contains(t, createStmt, ".create entity_group MetricsSpoke")
 	require.Contains(t, createStmt, "cluster('https://cluster1.kusto.net').database('Metrics')")
 	require.Contains(t, createStmt, "cluster('https://cluster2.kusto.net').database('Metrics')")
@@ -999,9 +980,9 @@ func TestGenerateEntityGroupDefinitions_DeterministicOrdering(t *testing.T) {
 	hubDatabases := []string{"Hub3", "Hub1", "Hub2"}
 
 	spokeDBEndpoints := schemaToSpokeDBEndpoints(schemaByEndpoint)
-	var previousResult map[string][]string
+	var previousResult map[string][]federationGroup
 	for range 5 {
-		result := generateEntityGroupDefinitions(spokeDBEndpoints, hubDatabases)
+		result := generateEntityGroupDefinitions(spokeDBEndpoints, hubDatabases, federationOptions{})
 		if previousResult != nil {
 			require.Equal(t, previousResult, result, "results should be deterministic across runs")
 		}
@@ -1009,17 +990,12 @@ func TestGenerateEntityGroupDefinitions_DeterministicOrdering(t *testing.T) {
 	}
 
 	// Also verify that entity groups within each hub are sorted by spoke database name
-	// Each entity group generates 2 statements (drop + create), so 3 groups = 6 statements
-	result := generateEntityGroupDefinitions(spokeDBEndpoints, hubDatabases)
+	result := generateEntityGroupDefinitions(spokeDBEndpoints, hubDatabases, federationOptions{})
 	for _, entityGroups := range result {
-		require.Len(t, entityGroups, 6) // 3 entity groups x 2 statements each
-		// Should be sorted: DBASpoke, DBMSpoke, DBZSpoke (with drop then create for each)
-		require.Equal(t, ".drop entity_group DBASpoke", entityGroups[0])
-		require.Contains(t, entityGroups[1], ".create entity_group DBASpoke")
-		require.Equal(t, ".drop entity_group DBMSpoke", entityGroups[2])
-		require.Contains(t, entityGroups[3], ".create entity_group DBMSpoke")
-		require.Equal(t, ".drop entity_group DBZSpoke", entityGroups[4])
-		require.Contains(t, entityGroups[5], ".create entity_group DBZSpoke")
+		require.Len(t, entityGroups, 3)
+		require.Equal(t, "DBASpoke", entityGroups[0].name)
+		require.Equal(t, "DBMSpoke", entityGroups[1].name)
+		require.Equal(t, "DBZSpoke", entityGroups[2].name)
 	}
 }
 
@@ -1030,7 +1006,7 @@ func TestGenerateKustoFunctionDefinitions(t *testing.T) {
 			"t2": {"ep1", "ep2"},
 		},
 	}
-	funcs := generateKustoFunctionDefinitions(m)
+	funcs := generateKustoFunctionDefinitions(m, federationOptions{})
 	require.Contains(t, funcs, "db1")
 	foundT1 := false
 	foundT2 := false
@@ -1108,6 +1084,59 @@ func TestAppendBoundedNames(t *testing.T) {
 	require.Equal(t, []string{"a"}, appendBoundedNames([]string{"a"}, []string{"b"}, 0))
 }
 
+func newKustoManagementServer(t *testing.T, handle http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	// The SDK uses default metadata for an empty 404, but tries to decode a text 404 as JSON.
+	mux.HandleFunc("GET /v1/rest/auth/metadata", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("POST /v1/rest/mgmt", handle)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestExecuteKustoScripts(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		rows    string
+		wantErr string
+	}{
+		{"success", `[["Completed"],["Completed"]]`, ""},
+		{"partial failure", `[["Completed"],["Failed"]]`, `script 1: command 2 did not complete: result="Failed"`},
+		{"skipped", `[["Skipped"],["Completed"]]`, `script 1: command 1 did not complete: result="Skipped"`},
+		{"missing result", `[["Completed"]]`, "script 1: expected 2 command results, got 1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := newKustoManagementServer(t, func(w http.ResponseWriter, r *http.Request) {
+				rows := tt.rows
+				if calls.Add(1) > 1 {
+					rows = `[["Completed"]]`
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"Tables":[{"TableName":"Table_0","Columns":[
+					{"ColumnName":"Result","ColumnType":"string","DataType":"String"}],"Rows":%s}]}`, rows)
+			})
+			client, err := newHeartbeatKustoClient(server.URL, "")
+			require.NoError(t, err)
+			defer client.Close()
+			scripts := [][]string{
+				{".create function A() { 1 }\n", ".create function B() { 2 }\n"},
+				{".create function C() { 3 }\n"},
+			}
+			err = executeKustoScripts(t.Context(), client, "Logs", scripts)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+			require.EqualValues(t, 2, calls.Load(), "a command failure should not prevent later batches")
+		})
+	}
+}
+
 func TestSplitKustoScripts(t *testing.T) {
 	funcs := []string{"a", "b", "c"}
 	preamble := ".execute database script with (ContinueOnErrors=true)\n<|\n"
@@ -1152,12 +1181,12 @@ func TestFederationSkipsUnavailableHubDatabases(t *testing.T) {
 	require.Len(t, selected, 2)
 	require.Equal(t, tables["Logs"], selected["Logs"])
 	require.Equal(t, tables["Metrics"], selected["Metrics"])
-	groups := generateEntityGroupDefinitions(spokes, destinations)
+	groups := generateEntityGroupDefinitions(spokes, destinations, federationOptions{})
 	require.Len(t, groups, 3)
 	require.NotContains(t, groups, "containers")
 	// Cross-database spoke references do not require a same-name hub database.
-	require.Contains(t, strings.Join(groups["Logs"], "\n"), "containersSpoke")
-	functions := generateKustoFunctionDefinitions(selected)
+	require.Contains(t, groups["Logs"], federationGroup{name: "containersSpoke", entities: []string{"cluster('https://spoke').database('containers')"}})
+	functions := generateKustoFunctionDefinitions(selected, federationOptions{})
 	require.Len(t, functions, 2)
 	require.Contains(t, strings.Join(functions["Logs"], "\n"), "Containerd()")
 	require.Contains(t, strings.Join(functions["Metrics"], "\n"), "GoInfo()")
@@ -1181,8 +1210,8 @@ func TestFederationNoAvailableDestinations(t *testing.T) {
 	require.Empty(t, destinations)
 	require.Empty(t, selected)
 	require.Equal(t, []string{"Logs"}, skipped)
-	require.Empty(t, generateEntityGroupDefinitions(map[string][]string{"Logs": {"https://spoke"}}, destinations))
-	require.Empty(t, generateKustoFunctionDefinitions(selected))
+	require.Empty(t, generateEntityGroupDefinitions(map[string][]string{"Logs": {"https://spoke"}}, destinations, federationOptions{}))
+	require.Empty(t, generateKustoFunctionDefinitions(selected, federationOptions{}))
 }
 
 func TestEnsureHubTables(t *testing.T) {

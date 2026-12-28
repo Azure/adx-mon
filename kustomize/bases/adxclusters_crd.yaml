@@ -101,6 +101,13 @@ spec:
                 description: Supports cluster partitioning. Only relevant if Role
                   is set.
                 properties:
+                  entityGroupSuffix:
+                    default: Spoke
+                    description: EntityGroupSuffix is appended to each database name
+                      in generated entity groups and functions.
+                    maxLength: 64
+                    pattern: ^[a-zA-Z0-9_]+$
+                    type: string
                   federatedTargets:
                     description: If role is "Partition", specifies the Federated cluster(s)
                       details for heartbeating.
@@ -143,6 +150,10 @@ spec:
                       heartbeat table.
                     pattern: ^[a-zA-Z0-9_]+$
                     type: string
+                  includeCurrentCluster:
+                    description: IncludeCurrentCluster adds or replaces current_cluster
+                      with the source endpoint in generated functions.
+                    type: boolean
                   partitioning:
                     additionalProperties:
                       type: string
