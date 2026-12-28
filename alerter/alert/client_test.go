@@ -72,7 +72,7 @@ func TestClient_Create_BadRequest(t *testing.T) {
 		Destination: "MDM://Platform",
 		Description: "description",
 	})
-	require.Errorf(t, err, "write failed: 400 Bad Request")
+	require.EqualError(t, err, "write failed: HTTP 400")
 }
 
 // BenchmarkClient_Create_Concurrent sends alerts from parallel goroutines through one
@@ -119,21 +119,39 @@ func BenchmarkClient_Create_Concurrent(b *testing.B) {
 }
 
 func TestClient_Create_TooManyRequests(t *testing.T) {
+	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		rw.Header().Set("Content-Length", "100")
 		rw.WriteHeader(http.StatusTooManyRequests)
+		rw.(http.Flusher).Flush()
+		<-release
 	}))
-	// Close the server when test finishes
 	defer server.Close()
+	defer close(release)
 
-	c, err := alert.NewClient(time.Second)
+	c, err := alert.NewClient(30 * time.Second)
 	require.NoError(t, err)
 
-	err = c.Create(context.Background(), server.URL+"/alerts", alert.Alert{
-		Summary:     "summary",
-		Title:       "title",
-		Severity:    1,
-		Destination: "MDM://Platform",
-		Description: "description",
-	})
-	require.ErrorIs(t, err, alert.ErrTooManyRequests)
+	done := make(chan error, 1)
+	go func() { done <- c.Create(t.Context(), server.URL+"/alerts", alert.Alert{}) }()
+	require.ErrorIs(t, recvWithTimeout(t, done, "429 before response body"), alert.ErrTooManyRequests)
+}
+
+func TestClient_Create_Stalled201BodyReturnsImmediately(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		rw.Header().Set("Content-Length", "100")
+		rw.WriteHeader(http.StatusCreated)
+		rw.(http.Flusher).Flush()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	c, err := alert.NewClient(30 * time.Second)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- c.Create(t.Context(), server.URL+"/alerts", alert.Alert{}) }()
+	require.NoError(t, recvWithTimeout(t, done, "201 before response body"))
 }

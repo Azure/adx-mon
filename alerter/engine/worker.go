@@ -33,6 +33,9 @@ type worker struct {
 	retryDelay time.Duration
 	clock      clock.Clock
 
+	// deliveryStatus, when set, receives each settled evaluation's delivery outcome.
+	deliveryStatus *deliveryStatusWriter
+
 	// criteria/expression evaluation cached at construction
 	matchAllowed bool
 	matchErr     error
@@ -52,6 +55,7 @@ type WorkerConfig struct {
 	HandlerFn        func(ctx context.Context, endpoint string, qc *QueryContext, row azquery.Row) error
 	CtrlClient       client.Client
 	sharedQuerySlots chan struct{}
+	deliveryStatus   *deliveryStatusWriter
 	Clock            clock.Clock
 }
 
@@ -70,17 +74,18 @@ func NewWorker(cfg *WorkerConfig) *worker {
 		workerClock = clock.RealClock{}
 	}
 	w := &worker{
-		rule:        cfg.Rule,
-		region:      cfg.Region,
-		kustoClient: cfg.KustoClient,
-		alertCli:    cfg.AlertClient,
-		alertAddr:   cfg.AlertAddr,
-		handlerFn:   cfg.HandlerFn,
-		querySlots:  querySlots,
-		ctrlCli:     cfg.CtrlClient,
-		queryTime:   maxQueryTime,
-		retryDelay:  defaultRetryDelay,
-		clock:       workerClock,
+		rule:           cfg.Rule,
+		region:         cfg.Region,
+		kustoClient:    cfg.KustoClient,
+		alertCli:       cfg.AlertClient,
+		alertAddr:      cfg.AlertAddr,
+		handlerFn:      cfg.HandlerFn,
+		querySlots:     querySlots,
+		ctrlCli:        cfg.CtrlClient,
+		queryTime:      maxQueryTime,
+		retryDelay:     defaultRetryDelay,
+		clock:          workerClock,
+		deliveryStatus: cfg.deliveryStatus,
 	}
 	allowed, err := cfg.Rule.Matches(cfg.Tags)
 	w.matchAllowed = allowed
@@ -100,7 +105,8 @@ func (e *worker) Run(ctx context.Context) {
 	ctx, e.cancel = context.WithCancel(ctx)
 	e.mu.Unlock()
 
-	// Best-effort: update criteria condition reflecting cached match evaluation
+	// Best-effort: update criteria condition reflecting cached match evaluation, and reset a
+	// delivery failure left by an older generation of the rule.
 	e.updateAlertRuleCriteriaCondition(ctx)
 
 	go func() {

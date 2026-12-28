@@ -200,7 +200,8 @@ spec:
 
 **Spec fields:**
 - `image` (string, optional): Container image for the alerter component.
-- `notificationEndpoint` (string, required): URI where alert notifications will be sent.
+- `notificationEndpoints` ([]string): URIs where alert notifications will be sent. Every notification is sent to each endpoint.
+- `notificationEndpoint` (string, deprecated): A single URI where alert notifications will be sent. Use a one-item `notificationEndpoints` list instead. Exactly one of `notificationEndpoint` and `notificationEndpoints` must be set.
 - `adxClusterSelector` (LabelSelector, required): Label selector to target ADXCluster CRDs.
 
 **Status fields:**
@@ -214,11 +215,14 @@ metadata:
   name: prod-alerter
 spec:
   image: "ghcr.io/azure/adx-mon/alerter:v1.0.0"
-  notificationEndpoint: "http://alerter-endpoint"
+  notificationEndpoints:
+    - "http://alerter-endpoint"
   adxClusterSelector:
     matchLabels:
       app: adx-mon
 ```
+
+To migrate from `notificationEndpoint`, move its URL into a one-item `notificationEndpoints` list and remove `notificationEndpoint`. The alerter reports each `AlertRule`'s delivery health in the rule's `NotificationDelivery` condition; see [Notification Delivery and AlertRule Status](../concepts.md#notification-delivery-and-alertrule-status).
 
 ---
 
@@ -321,7 +325,8 @@ kind: Alerter
 metadata:
   name: minimal-alerter
 spec:
-  notificationEndpoint: "http://alertmanager.example.com:9093/api/v1/alerts"
+  notificationEndpoints:
+    - "http://alertmanager.example.com:9093/api/v1"
   adxClusterSelector:
     matchLabels:
       app: my-adx # Selects the ADXCluster above
@@ -390,7 +395,8 @@ metadata:
   name: prod-alerter
 spec:
   image: "myacr.azurecr.io/adx-mon/alerter:v1.2.3"
-  notificationEndpoint: "http://prod-alertmanager.example.com:9093/api/v1/alerts"
+  notificationEndpoints:
+    - "http://prod-alertmanager.example.com:9093/api/v1"
   adxClusterSelector:
     matchLabels:
       app: adx-mon
@@ -400,7 +406,7 @@ This configuration demonstrates:
 - Full ADX cluster configuration with provisioning details
 - Ingestor configuration with custom replica count, endpoint, and ADXCluster reference
 - Collector configuration with explicit ingestor endpoint and custom image
-- Alerter configuration with custom image, notification endpoint, and ADXCluster selector
+- Alerter configuration with custom image, notification endpoints, and ADXCluster selector
 
 ---
 
