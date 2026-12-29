@@ -629,20 +629,19 @@ The operator supports a federated ADX cluster model to enable organizations to p
   - The federated operator updates KQL functions and entity groups as the fleet topology changes.
 
 - **Named Entity Groups:**  
-  - The federated operator creates persistent named entity groups in ADX using the naming pattern `{SpokeDatabaseName}Spoke` (e.g., `MetricsSpoke`, `LogsSpoke`).
+  - The federated operator names groups `{SpokeDatabaseName}Spoke` by default. `spec.federation.entityGroupSuffix` changes the suffix for both groups and generated function references. `includeCurrentCluster` optionally exposes the source endpoint as `current_cluster`.
   - Each entity group contains references to all partition cluster endpoints that have that database: `cluster('ep1').database('db'), cluster('ep2').database('db'), ...`
   - Entity groups are replicated across configured or discovered hub databases that are present in the hub's data-plane database inventory, ensuring consistent cross-cluster query capabilities.
   - A discovered database need not already exist on an externally provisioned hub. After the optional provisioning step, the operator lists available hub databases and skips unavailable destinations for entity-group, table, and function updates, logging a warning. Other databases continue synchronizing. Skipped destinations are reconsidered on the next reconciliation, including databases whose asynchronous provisioning has not finished. Database-listing errors still fail reconciliation rather than being treated as an empty inventory.
   - Spoke entity groups remain available in the selected hub databases even when the corresponding database is absent on the hub, preserving cross-database query capabilities. This does not create the missing hub database or remove existing federation objects.
-  - Since ADX does not support `.create-or-alter` for entity groups, the operator uses a drop-then-create pattern:
+  - The operator reads `.show entity_groups` once per destination database. It creates missing groups, skips unchanged groups, and replaces changed membership in place without dropping the group:
     ```kql
-    .drop entity_group MetricsSpoke
-    .create entity_group MetricsSpoke (cluster('https://cluster1.kusto.net').database('Metrics'), cluster('https://cluster2.kusto.net').database('Metrics'))
+    .alter entity_group MetricsSpoke (cluster('https://cluster1.kusto.net').database('Metrics'), cluster('https://cluster2.kusto.net').database('Metrics'))
     ```
   - Named entity groups provide better manageability than inline definitions: they can be inspected with `.show entity_groups`, updated independently, and referenced by multiple functions.
 
 - **Schema Flexibility:**  
-  - The dynamic object for database/table topology allows the federated operator to only federate queries to clusters that actually contain the relevant table, improving efficiency and flexibility.
+  - Membership is per database. Generated functions use `isfuzzy=true best_effort=true` to tolerate missing tables on individual partitions.
 
 ### Operational Considerations
 
